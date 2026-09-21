@@ -11,8 +11,16 @@ from app.services.layout_strategy import (
     STRATEGY_IDS,
     annotate_block_heuristic,
     apply_annotation,
+    bind_style_library,
+    enforce_chrome_strategy,
+    merge_chrome_runs,
+    merge_soft_wrapped_paragraphs,
+    merge_terms_column_pairs,
     normalize_layout_role,
     normalize_strategy_id,
+    promote_terms_section,
+    tag_page_chrome,
+    unify_paragraph_font_sizes,
 )
 from app.services.llm import LLMService
 
@@ -47,6 +55,10 @@ toc, terms, cover_fields, title, section, short_label, paragraph, caption, other
 硬性要求：
 1. 必须为输入中每个 source_id 产出一条；不要合并、不要新增 id。
 2. 目录样文本用 toc + toc_table；术语缩写表用 terms + terms_rows。
+   典型形态：「AB Annotation Browser」、两行「RCM / Routing Constraint Manager」、
+   或左列缩写右列释义的拆分块——一律 terms_rows，禁止标成 keep_breaks。
+   页眉、页脚、页码不是术语。即使以缩写开头（如 Virtuoso APR- ... : RAK），
+   也用 title/heading 整句翻译，禁止拆成缩写键 + 释义。
 3. 普通两段正文用 paragraph + body_flow，不要标成 terms。
 4. confidence 为 0~1；不确定时仍选最可能项并给较低 confidence。
 """
@@ -100,13 +112,28 @@ class LayoutAnnotator:
         self.llm = llm or LLMService()
 
     def annotate_page_heuristic(self, page_blocks: list[LayoutBlock]) -> int:
+        tag_page_chrome(page_blocks)
+        merge_chrome_runs(page_blocks)
         n = 0
         for block in page_blocks:
             if block.source_id and block.translate and (block.text or "").strip():
-                if block.type in _SKIP_TYPES:
+                if block.type in _SKIP_TYPES and not block.meta.get("chrome"):
+                    continue
+                if block.meta.get("chrome"):
+                    enforce_chrome_strategy(block)
+                    n += 1
                     continue
                 annotate_block_heuristic(block)
                 n += 1
+        # Second pass: Cadence-style Terms heading → glossary keys / defs.
+        n += promote_terms_section(page_blocks)
+        # Third pass: merge left-key + right-def into one terms_rows row (figure-2).
+        n += merge_terms_column_pairs(page_blocks)
+        n += merge_soft_wrapped_paragraphs(page_blocks)
+        unify_paragraph_font_sizes(page_blocks)
+        for block in page_blocks:
+            enforce_chrome_strategy(block)
+        bind_style_library(page_blocks)
         return n
 
     async def annotate_page(
@@ -117,22 +144,31 @@ class LayoutAnnotator:
         use_llm: bool = True,
     ) -> dict:
         """Annotate one page. Returns stats dict."""
+        # Measure and bind styles before the model sees the page, so a header
+        # that the parser marked non-translatable still enters the catalog.
+        self.annotate_page_heuristic(page_blocks)
         candidates = [
             b for b in page_blocks
-            if b.translate and (b.text or "").strip() and b.type not in _SKIP_TYPES
+            if b.translate and (b.text or "").strip()
+            and (b.type not in _SKIP_TYPES or b.meta.get("chrome"))
+            and not b.meta.get("merge_into")
         ]
         stats = {"candidates": len(candidates), "llm": 0, "heuristic": 0, "failed": 0}
         if not candidates:
             return stats
-
-        # Always seed heuristic so every block has a strategy even if LLM fails mid-way.
-        self.annotate_page_heuristic(page_blocks)
 
         if not use_llm:
             stats["heuristic"] = len(candidates)
             return stats
 
         page = candidates[0].page
+        # Recompute candidates after terms merge (absorbed defs drop out).
+        candidates = [
+            b for b in page_blocks
+            if b.translate and (b.text or "").strip()
+            and (b.type not in _SKIP_TYPES or b.meta.get("chrome"))
+            and not b.meta.get("merge_into")
+        ]
         payload = [_block_payload(b) for b in candidates]
         prompt = ANNOTATOR_USER.format(
             page=page,
@@ -152,11 +188,23 @@ class LayoutAnnotator:
             logger.warning("layout annotate page=%s failed: %s", page, exc)
             stats["failed"] = 1
             stats["heuristic"] = len(candidates)
+            # Keep heuristic terms merge even when LLM fails.
+            promote_terms_section(page_blocks)
+            merge_terms_column_pairs(page_blocks)
+            bind_style_library(page_blocks)
             return stats
 
         for block in candidates:
             item = mapping.get(block.source_id)
             if not item:
+                stats["heuristic"] += 1
+                continue
+            # Never let LLM demote an already-merged glossary row.
+            if (
+                block.meta.get("strategy_id") == "terms_rows"
+                and block.meta.get("layout_source") == "heuristic"
+                and (block.meta.get("terms_merged_from") or block.meta.get("terms"))
+            ):
                 stats["heuristic"] += 1
                 continue
             role = normalize_layout_role(item.get("layout_role"))
@@ -178,6 +226,16 @@ class LayoutAnnotator:
                 layout_source="llm",
             )
             stats["llm"] += 1
+        # Tag headers before glossary repair so a running title is never a term.
+        tag_page_chrome(page_blocks)
+        merge_chrome_runs(page_blocks)
+        promote_terms_section(page_blocks)
+        merge_terms_column_pairs(page_blocks)
+        merge_soft_wrapped_paragraphs(page_blocks)
+        for block in page_blocks:
+            enforce_chrome_strategy(block)
+        unify_paragraph_font_sizes(page_blocks)
+        bind_style_library(page_blocks)
         return stats
 
     async def annotate_document(

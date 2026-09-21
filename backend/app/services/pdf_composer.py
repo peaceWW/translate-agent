@@ -11,10 +11,16 @@ from app.services.pdf_runtime import serialized_pdf
 from app.models.schemas import LayoutBlock, TranslatedBlock
 from app.services.math_layout import (
     TOC_CSS_RULES,
+    ensure_icon_markers,
     estimate_block_width_pt,
     translated_html,
 )
-from app.services.layout_strategy import TERMS_CSS_RULES, resolve_compose_plan
+from app.services.layout_strategy import (
+    TERMS_CSS_RULES,
+    StrategyId,
+    is_terms_abbrev_key,
+    resolve_compose_plan,
+)
 from app.services.pdf_fonts import base_text_css, merge_archives, optimize_pdf_fonts
 from app.services.pdf_text import (
     font_control_maps,
@@ -24,7 +30,9 @@ from app.services.pdf_text import (
 )
 from app.services.pdf_artwork import visible_vector_regions
 
-LAYOUT_VERSION = 14
+LAYOUT_VERSION = 21
+# 正文字号比原文小两磅。同字号下中文全角字形比英文大，减两磅后更容易落进原框。
+BODY_FONT_REDUCE_PT = 2.0
 logger = logging.getLogger(__name__)
 
 # Overlap thresholds — relative to block area to avoid false positives from
@@ -39,6 +47,96 @@ _ABSORB_RE = re.compile(r'^\[MERGED_INTO:(.+?)\]$')
 def _parse_absorb_target(text: str) -> str | None:
     match = _ABSORB_RE.match((text or '').strip())
     return match.group(1) if match else None
+
+
+def _is_inline_icon_rect(rect: fitz.Rect, originals: list[LayoutBlock]) -> bool:
+    """True when ``rect`` is a small in-line icon already claimed by a text block."""
+    if rect.is_empty or rect.get_area() < 1:
+        return False
+    for block in originals:
+        candidates = []
+        if block.meta.get('inline_image'):
+            candidates.append(fitz.Rect(block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1))
+        for icon in block.meta.get('inline_icons') or []:
+            bb = icon.get('bbox')
+            if bb and len(bb) >= 4:
+                candidates.append(fitz.Rect(bb))
+        for other in candidates:
+            overlap = (rect & other).get_area()
+            if overlap > rect.get_area() * 0.5:
+                return True
+    return False
+
+
+def _block_line_rects(
+    block: LayoutBlock,
+    rect: fitz.Rect,
+    raw_blocks: list[dict],
+) -> list[fitz.Rect]:
+    """Prefer parser-stored line boxes; fall back to nearest MuPDF text block."""
+    meta_lines = block.meta.get('line_rects') or []
+    if meta_lines:
+        rects = [fitz.Rect(line) for line in meta_lines if line and len(line) >= 4]
+        if rects:
+            return rects
+    raw = min(
+        raw_blocks,
+        key=lambda b: sum(abs(a - c) for a, c in zip(b['bbox'], rect)),
+        default=None,
+    )
+    line_rects = [fitz.Rect(line['bbox']) for line in (raw or {}).get('lines', [])]
+    return line_rects or [fitz.Rect(rect)]
+
+
+def _filter_decorative_vectors(
+    vectors: list[fitz.Rect],
+    page_rect: fitz.Rect,
+) -> list[fitz.Rect]:
+    """Drop thin rules / frames that falsely lock glossary keys and cover fields."""
+    kept: list[fitz.Rect] = []
+    for rect in vectors:
+        if rect.height < 10 and rect.width > page_rect.width * 0.35:
+            continue  # horizontal rule
+        if rect.width < 10 and rect.height > page_rect.height * 0.25:
+            continue  # vertical rule
+        # Near-full-page frames must not swallow body text as LOCK.
+        if rect.width > page_rect.width * 0.85 and rect.height > page_rect.height * 0.85:
+            continue
+        kept.append(rect)
+    return kept
+
+
+def _page_unified_font_sizes(
+    originals: list[LayoutBlock],
+    translation_map: dict[str, TranslatedBlock],
+) -> dict[str, float]:
+    """One font size per structural group (toc / terms) on the page."""
+    buckets: dict[str, list[float]] = {'toc': [], 'terms': []}
+    for block in originals:
+        if not block.translate:
+            continue
+        tb = translation_map.get(block.source_id)
+        sample = (tb.translated_text if tb and tb.translated_text else None) or block.text
+        if sample and sample.startswith('[翻译失败:'):
+            sample = block.text
+        plan = resolve_compose_plan(block, text=sample, source_text=block.text)
+        hint = float(block.meta.get('font_size_hint') or 10)
+        hint = max(7.0, min(hint, 28.0))
+        if plan.toc:
+            buckets['toc'].append(hint)
+        elif plan.terms or block.meta.get('layout_role') == 'terms' or bool(block.meta.get('terms')):
+            buckets['terms'].append(min(hint, 12.0))
+    unified: dict[str, float] = {}
+    for key, sizes in buckets.items():
+        if not sizes:
+            continue
+        sizes.sort()
+        n = len(sizes)
+        if n % 2:
+            unified[key] = float(sizes[n // 2])
+        else:
+            unified[key] = float(sizes[n // 2 - 1] + sizes[n // 2]) / 2.0
+    return unified
 
 
 def _significant_overlap(a: fitz.Rect, b: fitz.Rect, ratio: float) -> bool:
@@ -254,19 +352,38 @@ class PDFComposerService:
                             and not b.meta.get('inline_math')
                         )
 
-                    protected_artwork = [
-                        fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
-                        for b in originals
-                        if not b.translate and not b.meta.get('inline_math')
-                    ]
+                    # Hard LOCK: display formulas + real images + non-translate figures
+                    # that are not glossary-key false positives.
                     formula_rects = [
                         fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
                         for b in originals if _is_display_lock(b)
                     ]
-                    image_rects = [fitz.Rect(i['bbox']) for i in source[page_index].get_image_info()]
-                    protected_artwork += image_rects
-                    protected_artwork += visible_vector_regions(source[page_index])
-                    protected = list(protected_artwork)
+                    image_rects = [
+                        r for r in (fitz.Rect(i['bbox']) for i in source[page_index].get_image_info())
+                        if not _is_inline_icon_rect(r, originals)
+                    ]
+                    figure_rects = [
+                        fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
+                        for b in originals
+                        if (
+                            not b.translate
+                            and not b.meta.get('inline_math')
+                            and not b.meta.get('inline_image')
+                            and b.type.value in {'figure', 'table'}
+                            and not is_terms_abbrev_key(b.text or '')
+                        )
+                    ]
+                    vector_rects = _filter_decorative_vectors(
+                        visible_vector_regions(source[page_index]),
+                        page.rect,
+                    )
+                    # Soft LOCK (vectors): used for body flow only — short labels /
+                    # terms keys ignore them so decorative rules don't retain AB/RA.
+                    hard_locks = list(formula_rects) + image_rects + figure_rects
+                    soft_locks = [r for r in vector_rects if r not in hard_locks]
+                    # Pixel QA still watches formulas + images + figures (not thin rules).
+                    protected = list(formula_rects) + image_rects + figure_rects
+                    unified_sizes = _page_unified_font_sizes(originals, translation_map)
                     prepared = []
                     absorb_redacts: list[fitz.Rect] = []
                     # Map primary -> absorbed layout blocks for FLOW bbox union.
@@ -279,14 +396,24 @@ class PDFComposerService:
                         if target:
                             absorb_members.setdefault(target, []).append(block)
 
+                    # Layout-time Terms merges (left key + right def) → redact def glyphs.
+                    for block in originals:
+                        target = block.meta.get('merge_into')
+                        if not target:
+                            continue
+                        absorb_members.setdefault(str(target), []).append(block)
+                        rect = fitz.Rect(block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1)
+                        absorb_redacts.extend(_block_line_rects(block, rect, raw_blocks))
+                        report.setdefault('absorbed_blocks', 0)
+                        report['absorbed_blocks'] += 1
+
                     # Absorbed members (incl. inline_math scraps) → redact glyphs only.
                     for block in originals:
                         tb = translation_map.get(block.source_id)
                         if not tb or not _parse_absorb_target(tb.translated_text):
                             continue
                         rect = fitz.Rect(block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1)
-                        raw = min(raw_blocks, key=lambda b: sum(abs(a - c) for a, c in zip(b['bbox'], rect)), default=None)
-                        line_rects = [fitz.Rect(line['bbox']) for line in (raw or {}).get('lines', [])] or [rect]
+                        line_rects = _block_line_rects(block, rect, raw_blocks)
                         absorb_redacts.extend(line_rects)
                         report.setdefault('absorbed_blocks', 0)
                         report['absorbed_blocks'] += 1
@@ -294,9 +421,10 @@ class PDFComposerService:
                     for block in originals:
                         if not block.translate:
                             continue
+                        if block.meta.get('merge_into'):
+                            continue
                         rect = fitz.Rect(block.bbox.x0,block.bbox.y0,block.bbox.x1,block.bbox.y1)
-                        raw = min(raw_blocks, key=lambda b: sum(abs(a-c) for a,c in zip(b['bbox'],rect)), default=None)
-                        line_rects = [fitz.Rect(line['bbox']) for line in (raw or {}).get('lines',[])] or [rect]
+                        line_rects = _block_line_rects(block, rect, raw_blocks)
                         floating = [r for r in image_rects if (rect & r).get_area() > .5
                                     and abs(r.x0-rect.x0) < 2 and abs(r.y0-rect.y0) < 3
                                     and r.width < rect.width*.5 and r.height < rect.height
@@ -312,18 +440,47 @@ class PDFComposerService:
                             original_rect.y1 = max(original_rect.y1, member.bbox.y1)
                             original_rect.x0 = min(original_rect.x0, member.bbox.x0)
                             original_rect.x1 = max(original_rect.x1, member.bbox.x1)
-                            member_raw = min(
-                                raw_blocks,
-                                key=lambda b: sum(abs(a - c) for a, c in zip(b['bbox'], (
-                                    member.bbox.x0, member.bbox.y0, member.bbox.x1, member.bbox.y1))),
-                                default=None,
+                            member_rect = fitz.Rect(
+                                member.bbox.x0, member.bbox.y0, member.bbox.x1, member.bbox.y1,
                             )
-                            for line in (member_raw or {}).get('lines', []):
-                                line_rects.append(fitz.Rect(line['bbox']))
-                        locks = list(formula_rects)
-                        for r in protected_artwork:
-                            if r not in locks:
-                                locks.append(r)
+                            line_rects.extend(_block_line_rects(member, member_rect, raw_blocks))
+                        # Prefer strategy early so short terms keys skip soft vector locks.
+                        preview_text = (
+                            tb.translated_text.strip()
+                            if tb and tb.translate and tb.translated_text.strip()
+                            and not tb.translated_text.startswith('[翻译失败:')
+                            else (block.text or '')
+                        )
+                        plan_preview = resolve_compose_plan(
+                            block, text=preview_text, source_text=block.text,
+                        )
+                        style = block.meta.get("style") if isinstance(block.meta.get("style"), dict) else {}
+                        style_locked = bool(style.get("locked"))
+                        chrome = (
+                            style.get("code") in {"header", "footer"}
+                            if style_locked
+                            else str(block.meta.get("chrome") or "") in {
+                                "header", "footer", "page_number",
+                            }
+                        )
+                        # One-line running titles must not grow a second line of
+                        # room — that is what drops "RAK" onto its own centered line.
+                        one_line_box = (
+                            "\n" not in (block.text or "").strip()
+                            and (original_rect.y1 - original_rect.y0) <= 28
+                        )
+                        if style_locked:
+                            keep_one_line = bool(style.get("single_line"))
+                        else:
+                            keep_one_line = chrome or (
+                                plan_preview.strategy_id == StrategyId.HEADING.value and one_line_box
+                            )
+                        soft_exempt = (
+                            plan_preview.strategy_id != StrategyId.BODY_FLOW.value
+                            or is_terms_abbrev_key(block.text or '')
+                            or is_terms_abbrev_key(preview_text)
+                        )
+                        locks = list(hard_locks) if soft_exempt else list(hard_locks) + soft_locks
                         if not tb or not tb.translate or not tb.translated_text.strip() or tb.translated_text.startswith('[翻译失败:'):
                             reason = '没有有效译文，已保留原文'
                         elif original_rect.is_empty or not page.rect.contains(original_rect):
@@ -332,9 +489,8 @@ class PDFComposerService:
                             self._retain(report, block, reason)
                             continue
                         # Anchor/Flow: expand into free space below within column, then shrink from LOCK.
+                        # Single-line headers stay one line high and use the page width.
                         rect = fitz.Rect(original_rect)
-                        flow_budget = 36 if absorb_members.get(block.source_id) else 20
-                        limit = min(page.rect.height - 12, original_rect.y1 + flow_budget)
                         obstacles = (
                             [fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
                              for b in originals
@@ -342,24 +498,78 @@ class PDFComposerService:
                              and b.source_id not in {m.source_id for m in absorb_members.get(block.source_id, [])}]
                             + locks
                         )
-                        for obstacle in obstacles:
-                            if min(rect.x1, obstacle.x1) > max(rect.x0, obstacle.x0) and obstacle.y0 >= original_rect.y1 - .1:
-                                limit = min(limit, obstacle.y0 - 1)
-                        rect.y1 = max(rect.y1, limit)
-                        if floating:
-                            rect.x0 = max(r.x1 for r in floating) + 5
+                        if keep_one_line:
+                            margin = 28.0
+                            rect.x0 = min(rect.x0, page.rect.x0 + margin)
+                            rect.x1 = max(rect.x1, page.rect.x1 - margin)
+                            rect.y0 = max(page.rect.y0, original_rect.y0 - 1)
+                            rect.y1 = min(page.rect.y1, original_rect.y1 + 2)
+                        else:
+                            flow_budget = 36 if absorb_members.get(block.source_id) else 20
+                            limit = min(page.rect.height - 12, original_rect.y1 + flow_budget)
+                            for obstacle in obstacles:
+                                if min(rect.x1, obstacle.x1) > max(rect.x0, obstacle.x0) and obstacle.y0 >= original_rect.y1 - .1:
+                                    limit = min(limit, obstacle.y0 - 1)
+                            rect.y1 = max(rect.y1, limit)
+                            if floating:
+                                rect.x0 = max(r.x1 for r in floating) + 5
                         if not _shrink_away_from_locks(rect, locks, original_rect):
                             self._retain(report, block, '与公式或图形保护区相交，已保留原文')
                             continue
                         raw = min(raw_blocks, key=lambda b: sum(abs(a-c) for a,c in zip(b['bbox'], (
                             block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1))), default=None)
                         spans = [s for line in (raw or {}).get('lines',[]) for s in line.get('spans',[])]
+                        # Prefer spans that fall inside this block's line_rects / bbox
+                        # so a nearby 18pt title does not inflate glossary defs.
+                        y0, y1 = block.bbox.y0, block.bbox.y1
+                        meta_lines = block.meta.get('line_rects') or []
+                        if meta_lines:
+                            y0 = min(float(r[1]) for r in meta_lines)
+                            y1 = max(float(r[3]) for r in meta_lines)
+                        local_spans = [
+                            s for s in spans
+                            if y0 - 2 <= (s.get('bbox') or [0, y0, 0, y1])[1] <= y1 + 2
+                        ] or spans
                         sizes = Counter()
-                        for span in spans:
+                        for span in local_spans:
                             sizes[round(span['size'],1)] += len(span.get('text',''))
-                        size = sizes.most_common(1)[0][0] if sizes else block.meta.get('font_size_hint',10)
-                        size = max(7, min(size, 28))
-                        bold = sum(len(s.get('text','')) for s in spans if 'bold' in s.get('font','').lower()) > sum(len(s.get('text','')) for s in spans)*.5
+                        hint = block.meta.get('font_size_hint')
+                        try:
+                            hint_f = float(hint) if hint is not None else None
+                        except (TypeError, ValueError):
+                            hint_f = None
+                        if sizes:
+                            size = sizes.most_common(1)[0][0]
+                            # If matched spans disagree strongly with parser hint, trust hint.
+                            if hint_f and abs(size - hint_f) > 4:
+                                size = hint_f
+                        else:
+                            size = hint_f if hint_f else 10
+                        if block.meta.get('font_locked'):
+                            try:
+                                size = float(block.meta.get('font_size_hint') or size)
+                            except (TypeError, ValueError):
+                                pass
+                        size = max(7, min(float(size), 28))
+                        # Terms glossary: never inherit a title-sized face.
+                        if plan_preview.terms or block.meta.get('layout_role') == 'terms':
+                            size = min(size, float(hint_f or size), 12.0)
+                            size = max(8.0, size)
+                        # Page-level unify for TOC / terms so CJK entries share one size.
+                        if plan_preview.toc and 'toc' in unified_sizes:
+                            size = unified_sizes['toc']
+                        elif plan_preview.terms and 'terms' in unified_sizes:
+                            size = unified_sizes['terms']
+                        if style_locked and style.get("font_size"):
+                            size = max(7.0, min(28.0, float(style["font_size"])))
+                        elif (
+                            plan_preview.strategy_id == StrategyId.BODY_FLOW.value
+                            and not plan_preview.toc
+                            and not plan_preview.terms
+                            and not chrome
+                        ):
+                            size = max(7.0, round(float(size) - BODY_FONT_REDUCE_PT, 1))
+                        bold = sum(len(s.get('text','')) for s in local_spans if 'bold' in s.get('font','').lower()) > sum(len(s.get('text','')) for s in local_spans)*.5
                         # Align from source glyph positions only — never from title/section
                         # type or "wide + near top" heuristics (those forced Purpose/body center).
                         meta_align = block.meta.get('align')
@@ -371,6 +581,8 @@ class PDFComposerService:
                         # Preserve semantic text, not the source PDF's arbitrary line wraps.
                         text = repair_cached_controls(tb.translated_text.strip(), spans, control_maps)
                         text = repair_legacy_prose_scripts(text, tb.source_text)
+                        icon_host = block.text if '[[ICON:' in (block.text or '') else (tb.source_text or '')
+                        text = ensure_icon_markers(icon_host, text)
                         # Prefer strategy_id annotated at parse/LLM time; else heuristic.
                         plan = resolve_compose_plan(
                             block, text=text, source_text=tb.source_text,
@@ -381,6 +593,10 @@ class PDFComposerService:
                         short_label = plan.short_label
                         element = plan.element
                         strategy = plan.strategy_label
+                        if toc and 'toc' in unified_sizes:
+                            size = unified_sizes['toc']
+                        elif terms and 'terms' in unified_sizes:
+                            size = unified_sizes['terms']
                         bbox_note = 'none'
                         if plan.widen:
                             needed = estimate_block_width_pt(text, size)
@@ -418,7 +634,8 @@ class PDFComposerService:
                                 toc=toc,
                                 terms=terms,
                                 keep_breaks=keep_breaks,
-                                nowrap=short_label or keep_breaks,
+                                nowrap=short_label or keep_breaks or keep_one_line,
+                                inline_icons=block.meta.get('inline_icons') or None,
                             )
                         except (ValueError, RuntimeError):
                             _record_layout_decision(report, {
@@ -456,16 +673,36 @@ class PDFComposerService:
                         #   5. −10% font, tight   line-height (1.05)
                         #   6. −10% font, minimum line-height (1.00)
                         #   7. −15% font, minimum line-height (1.00)
-                        _COMPRESSION_LEVELS = [
-                            # (font_scale, line_height, scale_low_override)
-                            (1.00, 1.15, None),   # original — best readability
-                            (1.00, 1.10, None),   # compact line-height
-                            (0.95, 1.10, None),   # −5% font
-                            (0.95, 1.05, None),   # −5% font + tight lines
-                            (0.90, 1.05, None),   # −10% font + tight lines
-                            (0.90, 1.00, None),   # −10% font + min lines
-                            (0.85, 1.00, None),   # −15% font + min lines — last resort
-                        ]
+                        # TOC / terms / font-locked fragments: freeze size (only tighten line-height)
+                        # so one paragraph cannot end up as two different faces.
+                        # Headers shrink until the whole title stays on one line.
+                        if keep_one_line:
+                            _COMPRESSION_LEVELS = [
+                                (1.00, 1.05, None),
+                                (0.92, 1.00, None),
+                                (0.85, 1.00, None),
+                                (0.78, 1.00, None),
+                                (0.70, 1.00, None),
+                            ]
+                        elif toc or terms or block.meta.get("font_locked"):
+                            _COMPRESSION_LEVELS = [
+                                (1.00, 1.15, None),
+                                (1.00, 1.10, None),
+                                (1.00, 1.05, None),
+                                (1.00, 1.00, None),
+                                (0.95, 1.00, None),
+                            ]
+                        else:
+                            _COMPRESSION_LEVELS = [
+                                # (font_scale, line_height, scale_low_override)
+                                (1.00, 1.15, None),   # original — best readability
+                                (1.00, 1.10, None),   # compact line-height
+                                (0.95, 1.10, None),   # −5% font
+                                (0.95, 1.05, None),   # −5% font + tight lines
+                                (0.90, 1.05, None),   # −10% font + tight lines
+                                (0.90, 1.00, None),   # −10% font + min lines
+                                (0.85, 1.00, None),   # −15% font + min lines — last resort
+                            ]
                         fitted = False
                         missing_glyphs = False
                         best_css = None
@@ -475,7 +712,11 @@ class PDFComposerService:
                         best_adj_size = size
                         # TOC / terms / body prose: never center. Center only for true
                         # cover-style blocks (not plain paragraph strategy).
-                        if toc or terms or plan.prefer_left:
+                        if style_locked and style.get("align") in {"left", "center", "right", "justify"}:
+                            align = style["align"]
+                        elif keep_one_line and source_align in {'left', 'center', 'right'}:
+                            align = source_align
+                        elif toc or terms or plan.prefer_left:
                             align = 'left'
                         elif element == 'paragraph':
                             # 正文压缩适配：通栏正文一律两端对齐（视觉靠左），禁止居中。
@@ -498,6 +739,8 @@ class PDFComposerService:
                                 css += TOC_CSS_RULES
                             elif terms:
                                 css += TERMS_CSS_RULES
+                                if style.get("key_width"):
+                                    css += f"td.terms-key{{width:{float(style['key_width']):.1f}pt}}"
                             with fitz.open() as trial:
                                 trial_page = trial.new_page(width=page.rect.width, height=page.rect.height)
                                 spare, scale = trial_page.insert_htmlbox(
@@ -582,11 +825,19 @@ class PDFComposerService:
                         if block.source_id in overlaps_small:
                             self._retain(report, block, '与相邻译文区域重叠，已保留较小块原文')
                             continue
-                        # Second pass: shrink again vs LOCK only — never vs retained prose.
+                        # Second pass: shrink again vs HARD locks only (formulas/images/figures).
+                        # Soft vector rules already ignored for terms/short labels above.
                         adjusted = fitz.Rect(rect)
-                        if not _shrink_away_from_locks(adjusted, formula_rects + [
-                            r for r in protected_artwork if r not in formula_rects and r not in floating
-                        ], fitz.Rect(block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1)):
+                        second_locks = list(hard_locks)
+                        plan_again = resolve_compose_plan(block, text=block.text, source_text=block.text)
+                        if (
+                            plan_again.strategy_id == StrategyId.BODY_FLOW.value
+                            and not is_terms_abbrev_key(block.text or '')
+                        ):
+                            second_locks = second_locks + soft_locks
+                        if not _shrink_away_from_locks(adjusted, second_locks, fitz.Rect(
+                            block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1,
+                        )):
                             self._retain(report, block, '与公式或图形保护区相交，已保留原文')
                             continue
                         safe.append((block, adjusted, html, css, floor, line_rects, archive, floating))
@@ -597,6 +848,19 @@ class PDFComposerService:
                         page.add_redact_annot(line_rect, fill=False, cross_out=False)
                     if safe or absorb_redacts:
                         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                              graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                                              text=fitz.PDF_REDACT_TEXT_REMOVE)
+                    # Lift inline icons out of their old holes; HTML reinserts them in-flow.
+                    icon_rects = []
+                    for block, *_rest in safe:
+                        for icon in block.meta.get('inline_icons') or []:
+                            bb = icon.get('bbox')
+                            if bb and len(bb) >= 4:
+                                icon_rects.append(fitz.Rect(bb))
+                    if icon_rects:
+                        for icon_rect in icon_rects:
+                            page.add_redact_annot(icon_rect, fill=(1, 1, 1))
+                        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE,
                                               graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                                               text=fitz.PDF_REDACT_TEXT_REMOVE)
                     for block,rect,html,css,floor,_,archive,_ in safe:

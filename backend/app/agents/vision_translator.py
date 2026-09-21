@@ -26,8 +26,9 @@ VISION_SYSTEM = """你是严谨的学术论文视觉翻译器。你会看到整�
 3. 不要把普通小数改成 Unicode 上下标（如勿将 0.75 写成 ₀.₇₅）。
 4. text_hint 仅供参考，可能因 PDF 提取丢失上下标；发现冲突时以截图为准。
 5. 中文译文紧凑专业，视觉长度接近原段落，勿展开解释。
-6. 专业缩写（ADC、PLL、CMOS 等）保留英文。
+6. 专业缩写（ADC、PLL、CMOS、AB、RCM、QoR 等）保留英文；若区块是术语表（layout_role=terms / strategy=terms_rows），缩写键保留英文，释义必须译成中文，禁止整行英文定义原样输出。页眉/页脚（chrome=header/footer）整句翻译，不要当成术语表拆开。
 7. 若原文/截图中同一区块含多个自然段（段间空行），译文用空行（\\n\\n）分隔对应段落，勿并成一段。
+8. text_hint 中的 [[ICON:n]] 是行内小图标占位，必须原样保留在对应括号内（截图里图标所在位置），不要删掉、不要译成文字。
 """
 
 VISION_USER = """源语言：{source_lang}；目标语言：{target_lang}
@@ -113,6 +114,21 @@ class VisionTranslationAgent:
                      round(block.bbox.x1, 1), round(block.bbox.y1, 1)],
             "text_hint": hint,
         }
+        role = block.meta.get("layout_role")
+        sid = block.meta.get("strategy_id")
+        if role:
+            payload["layout_role"] = role
+        if sid:
+            payload["strategy_id"] = sid
+        style = block.meta.get("style") if isinstance(block.meta.get("style"), dict) else {}
+        if style.get("locked"):
+            payload["style_code"] = style.get("code")
+            payload["style_rule"] = style.get("translate")
+        if role == "terms" or sid == "terms_rows" or bool(block.meta.get("terms")):
+            payload["terms_hint"] = "缩写保留英文；释义译中文"
+        if block.meta.get("chrome") in {"header", "footer", "page_number"}:
+            payload["chrome"] = block.meta.get("chrome")
+            payload["terms_hint"] = "页眉页脚整句翻译，保留专名与缩写，不要拆成术语"
         budget = _layout_budget_hint(block)
         if budget:
             payload["length_hint"] = budget

@@ -472,6 +472,273 @@ class PDFLayoutTests(unittest.TestCase):
                 b = next(w for w in words if '三个部分' in w[4] or '文档分为' in w[4])
                 self.assertGreater(b[1] - a[3], 8)
 
+    def test_line_rects_meta_used_for_redaction(self):
+        """Parser line_rects must drive redact so split paras don't ghost-overlap."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'source.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=300)
+                # One MuPDF block with two visual lines — we split into two LayoutBlocks.
+                page.insert_text((40, 60), 'First English sentence here.', fontsize=11)
+                page.insert_text((40, 100), 'Second English sentence here.', fontsize=11)
+                doc.save(path)
+            blocks = [
+                LayoutBlock(
+                    source_id='a', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=40, y0=48, x1=280, y1=68),
+                    text='First English sentence here.',
+                    meta={
+                        'font_size_hint': 11,
+                        'align': 'left',
+                        'line_rects': [[40, 48, 280, 68]],
+                    },
+                ),
+                LayoutBlock(
+                    source_id='b', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=40, y0=88, x1=290, y1=108),
+                    text='Second English sentence here.',
+                    meta={
+                        'font_size_hint': 11,
+                        'align': 'left',
+                        'line_rects': [[40, 88, 290, 108]],
+                    },
+                ),
+            ]
+            result = [
+                TranslatedBlock(
+                    source_id='a', page=1, type=BlockType.PARAGRAPH,
+                    source_text=blocks[0].text,
+                    translated_text='这里是第一句中文句子。',
+                    translate=True,
+                ),
+                TranslatedBlock(
+                    source_id='b', page=1, type=BlockType.PARAGRAPH,
+                    source_text=blocks[1].text,
+                    translated_text='这里是第二句中文句子。',
+                    translate=True,
+                ),
+            ]
+            report = {}
+            PDFComposerService().compose(path, root / 'out.pdf', blocks, result, report=report)
+            self.assertEqual(report.get('retained_blocks'), [])
+            with fitz.open(root / 'out.pdf') as doc:
+                text = doc[0].get_text()
+                self.assertIn('第一句', text)
+                self.assertIn('第二句', text)
+                self.assertNotIn('First English', text)
+                self.assertNotIn('Second English', text)
+
+    def test_terms_abbrev_ignores_decorative_vector_lock(self):
+        """Short AB/RA keys must not be retained solely for a page rule vector."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'source.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page(width=400, height=300)
+                # Soft vector cluster overlapping the glossary key (not a formula/image).
+                page.draw_rect(
+                    fitz.Rect(30, 40, 110, 85),
+                    color=(0.85, 0.85, 0.85),
+                    fill=(0.95, 0.95, 0.95),
+                )
+                page.insert_text((40, 60), 'AB', fontsize=11)
+                page.insert_text((120, 60), 'Annotation Browser', fontsize=11)
+                doc.save(path)
+            blocks = [
+                LayoutBlock(
+                    source_id='ab', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=40, y0=48, x1=70, y1=68),
+                    text='AB',
+                    meta={
+                        'font_size_hint': 11,
+                        'align': 'left',
+                        'line_rects': [[40, 48, 70, 68]],
+                        'layout_role': 'short_label',
+                        'strategy_id': 'short_nowrap',
+                        'layout_confidence': 0.9,
+                        'layout_source': 'llm',
+                    },
+                ),
+                LayoutBlock(
+                    source_id='def', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=120, y0=48, x1=320, y1=68),
+                    text='Annotation Browser',
+                    meta={
+                        'font_size_hint': 11,
+                        'align': 'left',
+                        'line_rects': [[120, 48, 320, 68]],
+                    },
+                ),
+            ]
+            result = [
+                TranslatedBlock(
+                    source_id='ab', page=1, type=BlockType.PARAGRAPH,
+                    source_text='AB', translated_text='AB', translate=True,
+                ),
+                TranslatedBlock(
+                    source_id='def', page=1, type=BlockType.PARAGRAPH,
+                    source_text='Annotation Browser',
+                    translated_text='标注浏览器',
+                    translate=True,
+                ),
+            ]
+            report = {}
+            PDFComposerService().compose(path, root / 'out.pdf', blocks, result, report=report)
+            retained_ids = {e['source_id'] for e in report.get('retained_blocks', [])}
+            self.assertNotIn('ab', retained_ids)
+            with fitz.open(root / 'out.pdf') as doc:
+                text = re.sub(r'\s+', '', doc[0].get_text())
+                self.assertIn('标注浏览器', text)
+                self.assertNotIn('AnnotationBrowser', text)
+
+    def test_toc_page_unified_font_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'source.pdf'
+            toc_a = 'Purpose................................ 4'
+            toc_b = 'Audience .............................. 4'
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=400)
+                page.insert_text((72, 100), toc_a, fontsize=14)
+                page.insert_text((72, 140), toc_b, fontsize=9)
+                doc.save(path)
+            blocks = [
+                LayoutBlock(
+                    source_id='t1', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=72, y0=88, x1=420, y1=110),
+                    text=toc_a,
+                    meta={
+                        'font_size_hint': 14, 'align': 'left', 'toc': True,
+                        'strategy_id': 'toc_table', 'layout_role': 'toc',
+                        'layout_confidence': 0.95, 'layout_source': 'llm',
+                        'line_rects': [[72, 88, 420, 110]],
+                    },
+                ),
+                LayoutBlock(
+                    source_id='t2', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=72, y0=128, x1=420, y1=150),
+                    text=toc_b,
+                    meta={
+                        'font_size_hint': 9, 'align': 'left', 'toc': True,
+                        'strategy_id': 'toc_table', 'layout_role': 'toc',
+                        'layout_confidence': 0.95, 'layout_source': 'llm',
+                        'line_rects': [[72, 128, 420, 150]],
+                    },
+                ),
+            ]
+            result = [
+                TranslatedBlock(
+                    source_id='t1', page=1, type=BlockType.PARAGRAPH,
+                    source_text=toc_a, translated_text='目的................................ 4', translate=True,
+                ),
+                TranslatedBlock(
+                    source_id='t2', page=1, type=BlockType.PARAGRAPH,
+                    source_text=toc_b, translated_text='受众 .............................. 4', translate=True,
+                ),
+            ]
+            report = {}
+            PDFComposerService().compose(path, root / 'out.pdf', blocks, result, report=report)
+            sizes = {
+                d['source_id']: d['font_size_src']
+                for d in report['layout_decisions']
+                if d['source_id'] in {'t1', 't2'}
+            }
+            self.assertEqual(sizes['t1'], sizes['t2'])
+            self.assertEqual(sizes['t1'], 11.5)  # median of [9, 14]
+
+
+
+    def test_compose_merged_terms_two_column(self):
+        """Figure-2 style: AB | CN def in one terms_rows table, no English ghost."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'source.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=400)
+                page.insert_text((72, 50), 'Terms', fontsize=14)
+                page.insert_text((72, 90), 'AB', fontsize=10)
+                page.insert_text((160, 90), 'Annotation Browser', fontsize=10)
+                page.insert_text((72, 120), 'RCM', fontsize=10)
+                page.insert_text((160, 120), 'Routing Constraint Manager', fontsize=10)
+                doc.save(path)
+            blocks = [
+                LayoutBlock(
+                    source_id='h', page=1, type=BlockType.SECTION,
+                    bbox=BBox(x0=72, y0=38, x1=140, y1=56), text='Terms',
+                    meta={'font_size_hint': 14},
+                ),
+                LayoutBlock(
+                    source_id='ab', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=72, y0=78, x1=340, y1=96),
+                    text='AB\nAnnotation Browser',
+                    meta={
+                        'font_size_hint': 10, 'align': 'left',
+                        'strategy_id': 'terms_rows', 'layout_role': 'terms',
+                        'layout_source': 'heuristic', 'terms': True,
+                        'line_rects': [[72, 78, 95, 96], [160, 78, 300, 96]],
+                        'terms_merged_from': 'ab_d',
+                    },
+                ),
+                LayoutBlock(
+                    source_id='ab_d', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=160, y0=78, x1=300, y1=96),
+                    text='Annotation Browser', translate=False,
+                    meta={'merge_into': 'ab', 'layout_absorb': True,
+                          'line_rects': [[160, 78, 300, 96]]},
+                ),
+                LayoutBlock(
+                    source_id='rcm', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=72, y0=108, x1=340, y1=126),
+                    text='RCM\nRouting Constraint Manager',
+                    meta={
+                        'font_size_hint': 10, 'align': 'left',
+                        'strategy_id': 'terms_rows', 'layout_role': 'terms',
+                        'layout_source': 'heuristic', 'terms': True,
+                        'line_rects': [[72, 108, 100, 126], [160, 108, 340, 126]],
+                        'terms_merged_from': 'rcm_d',
+                    },
+                ),
+                LayoutBlock(
+                    source_id='rcm_d', page=1, type=BlockType.PARAGRAPH,
+                    bbox=BBox(x0=160, y0=108, x1=340, y1=126),
+                    text='Routing Constraint Manager', translate=False,
+                    meta={'merge_into': 'rcm', 'layout_absorb': True,
+                          'line_rects': [[160, 108, 340, 126]]},
+                ),
+            ]
+            result = [
+                TranslatedBlock(
+                    source_id='h', page=1, type=BlockType.SECTION,
+                    source_text='Terms', translated_text='\u672f\u8bed', translate=True,
+                ),
+                TranslatedBlock(
+                    source_id='ab', page=1, type=BlockType.PARAGRAPH,
+                    source_text='AB\nAnnotation Browser',
+                    translated_text='AB\n\u6ce8\u91ca\u6d4f\u89c8\u5668', translate=True,
+                ),
+                TranslatedBlock(
+                    source_id='rcm', page=1, type=BlockType.PARAGRAPH,
+                    source_text='RCM\nRouting Constraint Manager',
+                    translated_text='RCM\n\u8def\u7531\u7ea6\u675f\u7ba1\u7406\u5668', translate=True,
+                ),
+            ]
+            report = {}
+            PDFComposerService().compose(path, root / 'out.pdf', blocks, result, report=report)
+            retained = {e['source_id'] for e in report.get('retained_blocks', [])}
+            self.assertNotIn('ab', retained)
+            self.assertNotIn('rcm', retained)
+            decisions = {d['source_id']: d for d in report.get('layout_decisions', [])}
+            self.assertEqual(decisions['ab']['element'], 'terms')
+            self.assertEqual(decisions['rcm']['strategy_id'], 'terms_rows')
+            with fitz.open(root / 'out.pdf') as doc:
+                text = re.sub(r'\s+', '', doc[0].get_text())
+                self.assertIn('\u672f\u8bed', text)
+                self.assertIn('\u6ce8\u91ca\u6d4f\u89c8\u5668', text)
+                self.assertIn('\u8def\u7531\u7ea6\u675f\u7ba1\u7406\u5668', text)
+                self.assertNotIn('AnnotationBrowser', text)
+                self.assertNotIn('RoutingConstraintManager', text)
+
 
 if __name__ == '__main__':
     unittest.main()

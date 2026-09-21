@@ -2,6 +2,7 @@ from __future__ import annotations
 from functools import lru_cache
 from html import escape
 from io import BytesIO
+from pathlib import Path
 from threading import Lock
 import re
 import os
@@ -9,6 +10,8 @@ import fitz
 from app.services.protection import QUANTITY_PATTERN
 
 _MATH = re.compile(r'\$\$(.+?)\$\$|\$(.+?)\$|\\\((.+?)\\\)', re.S)
+_ICON_MARK = re.compile(r'\[\[ICON:(\d+)\]\]')
+_EMPTY_PAREN = re.compile(r'[(（]\s*[)）]')
 _LOCK = Lock()
 
 # Placeholder markers for sub/sup tags that must survive html.escape()
@@ -173,6 +176,57 @@ def _formula_svg(expression: str, size: float):
     return data, width, height
 
 
+def ensure_icon_markers(source: str, translated: str) -> str:
+    """Put back ``[[ICON:n]]`` if the model dropped the inline-icon slot."""
+    marks = _ICON_MARK.findall(source or "")
+    if not marks:
+        return translated or ""
+    out = translated or ""
+    for mid in marks:
+        token = f"[[ICON:{mid}]]"
+        if token in out:
+            continue
+        paren = _EMPTY_PAREN.search(out)
+        if paren:
+            out = out[: paren.start() + 1] + token + out[paren.end() - 1 :]
+            continue
+        # Prefer the same relative offset as in the source when lengths are close.
+        src_at = (source or "").find(token)
+        if src_at >= 0 and source:
+            ratio = src_at / max(len(source), 1)
+            pos = int(round(ratio * len(out)))
+            pos = max(0, min(len(out), pos))
+            out = out[:pos] + token + out[pos:]
+        else:
+            out = out + token
+    return out
+
+
+def _splice_inline_icons(html: str, archive: fitz.Archive, icons: list[dict] | None):
+    if not icons or "[[ICON:" not in html:
+        return html
+
+    def repl(match: re.Match) -> str:
+        idx = int(match.group(1))
+        icon = next((item for item in icons if int(item.get("id", -1)) == idx), None)
+        if not icon:
+            return ""
+        path = icon.get("image_path") or ""
+        if not path or not os.path.exists(path):
+            return ""
+        data = Path(path).read_bytes()
+        name = f"inline-icon-{idx}.png"
+        archive.add(data, name)
+        width = float(icon.get("width") or 12)
+        height = float(icon.get("height") or 12)
+        return (
+            f'<img src="{name}" style="width:{width:.1f}pt;height:{height:.1f}pt;'
+            f'vertical-align:middle"/>'
+        )
+
+    return _ICON_MARK.sub(repl, html)
+
+
 def translated_html(
     text: str,
     size: float,
@@ -181,6 +235,7 @@ def translated_html(
     terms: bool = False,
     keep_breaks: bool | None = None,
     nowrap: bool | None = None,
+    inline_icons: list[dict] | None = None,
 ):
     """Escape prose; shape inline math locally (no model, network, or executable TeX).
 
@@ -227,7 +282,8 @@ def translated_html(
             html = [_nowrap_break_lines(joined)]
         elif nowrap and not keep_breaks:
             html = [f'<span style="white-space:nowrap">{"".join(html)}</span>']
-    return ''.join(html), visible_prose(''.join(prose)), archive
+    html_out = _splice_inline_icons(''.join(html), archive, inline_icons)
+    return html_out, _ICON_MARK.sub('', visible_prose(''.join(prose))), archive
 
 
 def _nowrap_break_lines(html: str) -> str:

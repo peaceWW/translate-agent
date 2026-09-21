@@ -24,8 +24,9 @@ TRANSLATE_INSTRUCTION = """请将下列学术文本从 {source_lang} 翻译为 {
 4. 英文日期短语若已是 [[KEEP_...]] 标记则原样保留；若未标记，译为规范中文日期（如 2019年12月1日），禁止写成「1 月 2019 日」这类语序错误。
 5. 只输出译文，不要解释。
 6. [[KEEP_...]] 是不可修改的保护标记，必须逐一原样保留且仅出现一次，不得展开、翻译、移动到文末或重复；不得自造额外 KEEP 标记。
-7. 图注必须完整翻译，保留图号、(a)/(b) 等子图标识和全部说明，不得因篇幅限制省略。
-8. 不要把普通数字改写成 Unicode 上下标（如勿将 0.75 写成 ₀.₇₅）。
+7. [[ICON:n]] 是行内图标占位，必须原样保留在原括号或原相对位置，不要翻译、不要删除。
+8. 图注必须完整翻译，保留图号、(a)/(b) 等子图标识和全部说明，不得因篇幅限制省略。
+9. 不要把普通数字改写成 Unicode 上下标（如勿将 0.75 写成 ₀.₇₅）。
 
 排版约束：
 {layout_hint}
@@ -42,7 +43,7 @@ UNMASKED_TRANSLATE_INSTRUCTION = """请将下列学术文本从 {source_lang} �
 硬性要求：
 1. 完整翻译全文，不要省略后半段。
 2. 保留 Fig./Table/Eq. 编号（可写成「图 10(a)」等对应形式）、单位数量、希腊字母与关系运算符，勿改写公式变量。
-3. 不要输出 [[KEEP_...]] 标记，不要解释，只输出译文。
+3. 不要输出 [[KEEP_...]] 标记，不要解释，只输出译文。[[ICON:n]] 必须原样保留。
 4. 不要把普通数字改写成 Unicode 上下标。
 
 排版约束：
@@ -70,8 +71,26 @@ def _layout_hint(block: LayoutBlock) -> str:
     height_pt = bbox.y1 - bbox.y0
     font_size = meta.get("font_size_hint", 10)
 
+    role = str(meta.get("layout_role") or "")
+    sid = str(meta.get("strategy_id") or "")
+    terms_hint = ""
+    style = meta.get("style") if isinstance(meta.get("style"), dict) else {}
+    if style.get("locked") and style.get("translate"):
+        terms_hint = f"【样式 {style.get('code')}】{style.get('translate')}"
+    elif meta.get("chrome") in {"header", "footer", "page_number"}:
+        terms_hint = (
+            "【页眉/页脚】整句翻译。产品名与缩写（Virtuoso、APR、RAK 等）必须保留，"
+            "不要拆成术语缩写键和释义，不要删掉句首或句尾的专名。"
+        )
+    elif role == "terms" or sid in {"terms_rows", "short_nowrap"} or bool(meta.get("terms")):
+        terms_hint = (
+            "【术语表】英文缩写键（如 AB、RCM、QoR）必须原样保留；"
+            "右侧/下文释义须译为中文，禁止整行保留英文定义。"
+        )
+
     if width_pt < 10 or height_pt < 5 or font_size < 5:
-        return "译文视觉长度应与原文相当，避免冗余展开。"
+        base = "译文视觉长度应与原文相当，避免冗余展开。"
+        return f"{terms_hint}{base}" if terms_hint else base
 
     line_height = font_size * 1.15
     approx_lines = max(1, round(height_pt / line_height))
@@ -79,10 +98,11 @@ def _layout_hint(block: LayoutBlock) -> str:
     total_char_budget = approx_lines * chars_per_line
     budget = int(total_char_budget * 0.85)
 
-    return (
+    base = (
         f"原文排版约 {approx_lines} 行×{chars_per_line} 字宽（{width_pt:.0f}pt），"
         f"建议译文控制在 {budget} 字以内，确保与原文视觉长度相当。"
     )
+    return f"{terms_hint}{base}" if terms_hint else base
 
 
 def _failure_block(block: LayoutBlock, message: str, protected: list[str] | None = None) -> TranslatedBlock:

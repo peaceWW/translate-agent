@@ -13,6 +13,7 @@ from app.services.protection import looks_like_formula, should_translate, SCIENT
 from app.services.pdf_text import font_control_maps, line_text, infer_text_align
 from app.services.math_layout import is_toc_text, visible_prose
 from app.services.pdf_artwork import visible_vector_regions
+from app.services.layout_strategy import is_terms_abbrev_key
 
 
 SECTION_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[IVXLC]+\.\s+)[A-Z].+")
@@ -22,6 +23,31 @@ CAPTION_RE = re.compile(r"^(?:Fig\.?|Figure|Table)\s*\.?\s*\d+", re.I)
 _PARA_GAP_VS_WRAP = 2.8
 # Absolute floor: gap must also exceed this fraction of line height.
 _PARA_GAP_VS_HEIGHT = 0.65
+
+
+def _insert_icon_marker(
+    line: str,
+    marker: str,
+    cx: float,
+    x0: float,
+    x1: float,
+    *,
+    beside_right: bool = False,
+    beside_left: bool = False,
+) -> str:
+    """Place an icon token inside empty parens, or at the glyph's x ratio."""
+    if beside_right:
+        return line + marker
+    if beside_left:
+        return marker + line
+    paren = re.search(r"[(（]\s*[)）]", line)
+    if paren:
+        return line[: paren.start() + 1] + marker + line[paren.end() - 1 :]
+    span = max(x1 - x0, 1.0)
+    ratio = min(max((cx - x0) / span, 0.0), 1.0)
+    pos = int(round(ratio * len(line)))
+    pos = max(0, min(len(line), pos))
+    return line[:pos] + marker + line[pos:]
 
 
 def _line_records(raw_block: dict, control_maps) -> list[dict]:
@@ -188,11 +214,22 @@ class PDFParserService:
                     ] or spans
                     rect = fitz.Rect(bbox)
                     # Labels inside diagrams must stay attached to the original artwork.
-                    # But guard against oversized drawing clusters that accidentally
-                    # encompass text blocks far from the actual artwork.
-                    inside_art = any(
+                    # Images are hard locks. Vector clusters alone are soft: they often
+                    # wrap cover titles / body prose (rules, underlines, page frames).
+                    # Only lock via vectors when the text is short/non-prose.
+                    alpha_n = sum(c.isalpha() for c in text)
+                    prose_like = alpha_n >= 8 or len(plain_text) > 24
+                    inside_image = any(
                         r.contains(rect) and r.get_area() < rect.get_area() * 8
-                        for r in image_rects + vector_rects
+                        for r in image_rects
+                    )
+                    inside_vector = any(
+                        r.contains(rect) and r.get_area() < rect.get_area() * 8
+                        for r in vector_rects
+                    )
+                    # Cover / title pages: never kill substantial prose for a vector frame.
+                    inside_art = inside_image or (
+                        inside_vector and not prose_like and block_type != BlockType.TITLE
                     )
                     math_chars = sum(
                         len(s.get("text", ""))
@@ -260,12 +297,80 @@ class PDFParserService:
                     )
 
         doc.close()
+        self._attach_inline_icons(blocks)
         self._protect_formula_fragments(blocks)
         self._lock_display_equations(blocks)
         self._tag_inline_math(blocks)
         # Reading order: page, then top-to-bottom, left-to-right
         blocks.sort(key=lambda b: (b.page, b.bbox.y0, b.bbox.x0))
         return blocks
+
+    @staticmethod
+    def _attach_inline_icons(blocks: list[LayoutBlock]) -> None:
+        """Mark small glyphs sitting inside a text line as inline icons.
+
+        Inject ``[[ICON:n]]`` into the host paragraph so translation keeps a
+        slot and the composer can reflow the picture with the sentence.
+        """
+        for fig in blocks:
+            if fig.type != BlockType.FIGURE or not fig.image_path:
+                continue
+            w = fig.bbox.x1 - fig.bbox.x0
+            h = fig.bbox.y1 - fig.bbox.y0
+            if w > 40 or h > 32 or w < 3 or h < 3:
+                continue
+            cx = (fig.bbox.x0 + fig.bbox.x1) / 2
+            cy = (fig.bbox.y0 + fig.bbox.y1) / 2
+            host = None
+            host_line = None
+            host_i = 0
+            best_gap = 1e9
+            for tb in blocks:
+                if tb.page != fig.page or not tb.translate or not (tb.text or "").strip():
+                    continue
+                lines = tb.meta.get("line_rects") or [[
+                    tb.bbox.x0, tb.bbox.y0, tb.bbox.x1, tb.bbox.y1,
+                ]]
+                for i, line in enumerate(lines):
+                    x0, y0, x1, y1 = (float(v) for v in line[:4])
+                    if cy < y0 - 4 or cy > y1 + 4:
+                        continue
+                    inside = (x0 - 2) <= cx <= (x1 + 2)
+                    gap_right = 0 <= fig.bbox.x0 - x1 <= 28
+                    gap_left = 0 <= x0 - fig.bbox.x1 <= 28
+                    if not (inside or gap_right or gap_left):
+                        continue
+                    gap = 0.0 if inside else min(abs(fig.bbox.x0 - x1), abs(x0 - fig.bbox.x1))
+                    if gap < best_gap:
+                        best_gap = gap
+                        host, host_line, host_i = tb, (x0, y0, x1, y1), i
+            if host is None or host_line is None:
+                continue
+            fig.meta["inline_image"] = True
+            fig.protected = False
+            icons = host.meta.setdefault("inline_icons", [])
+            idx = len(icons)
+            icons.append({
+                "id": idx,
+                "image_path": fig.image_path,
+                "bbox": [fig.bbox.x0, fig.bbox.y0, fig.bbox.x1, fig.bbox.y1],
+                "width": round(w, 2),
+                "height": round(h, 2),
+            })
+            marker = f"[[ICON:{idx}]]"
+            parts = host.text.split("\n")
+            target = host_i if host_i < len(parts) else max(len(parts) - 1, 0)
+            x0, _, x1, _ = host_line
+            beside_right = fig.bbox.x0 >= x1 - 1
+            beside_left = fig.bbox.x1 <= x0 + 1
+            if not parts:
+                parts = [marker]
+            else:
+                parts[target] = _insert_icon_marker(
+                    parts[target], marker, cx, x0, x1,
+                    beside_right=beside_right, beside_left=beside_left,
+                )
+            host.text = "\n".join(parts)
 
     @staticmethod
     def _mark_formula(block: LayoutBlock) -> None:
@@ -427,6 +532,9 @@ class PDFParserService:
                        or re.fullmatch(r'[A-Za-z]{0,3}(?:pd|total|max|min|sin|cos|log|exp)', w)
                        for w in words)
             )
+            # Glossary keys (AB / RA / QoR) look like "wordy fragments" but are prose.
+            if is_terms_abbrev_key(plain):
+                continue
             if (block.translate and block.type != BlockType.CAPTION
                     and block.bbox.y1 - block.bbox.y0 < 40 and len(plain) < 100
                     and (math_scrap or wordy_fragment or looks_like_formula(plain))):
