@@ -91,3 +91,72 @@ def repair_legacy_prose_scripts(text: str, source: str) -> str:
     if not any(is_prose(m[2]) for m in scripts.finditer(source)):
         return text
     return scripts.sub(lambda m: m[2] if is_prose(m[2]) else m[0], text)
+
+
+def infer_text_align(
+    raw_block: dict | None,
+    block_rect: fitz.Rect,
+    page_rect: fitz.Rect | None = None,
+) -> str:
+    """Infer left/center/right from source glyph line boxes — never from block type.
+
+    Defaults to ``left`` when evidence is weak so body text and section headings
+    (Purpose, Audience, …) are not forced to center. Center only when most lines
+    show balanced side padding inside the layout box (and optionally the page).
+    """
+    lines = (raw_block or {}).get('lines') or []
+    if not lines or block_rect.width < 8:
+        return 'left'
+
+    votes = Counter()
+    for line in lines:
+        lb = fitz.Rect(line.get('bbox', block_rect))
+        if lb.is_empty or lb.width < 1:
+            continue
+        left_pad = lb.x0 - block_rect.x0
+        right_pad = block_rect.x1 - lb.x1
+        tol = max(6.0, min(14.0, block_rect.width * 0.06))
+
+        # Tightly wrapped line (pads ≈ 0): alignment inside the box is undefined.
+        # Full-column body lines that nearly span the page have similar left/right
+        # page margins (~72pt) and must NOT be treated as centered.
+        if left_pad <= tol and right_pad <= tol:
+            if page_rect is not None and page_rect.width > 0:
+                page_left = lb.x0 - page_rect.x0
+                page_right = page_rect.x1 - lb.x1
+                block_left = block_rect.x0 - page_rect.x0
+                page_tol = max(10.0, page_rect.width * 0.08)
+                # Block itself sits in the left column → left-aligned body/heading.
+                if block_left <= max(24.0, page_rect.width * 0.18):
+                    votes['left'] += 1
+                elif (
+                    abs(page_left - page_right) <= page_tol
+                    and page_left > page_tol
+                    and page_right > page_tol
+                ):
+                    votes['center'] += 1
+                else:
+                    votes['left'] += 1
+            else:
+                votes['left'] += 1
+            continue
+
+        if left_pad <= tol and right_pad > tol * 1.4:
+            votes['left'] += 1
+        elif right_pad <= tol and left_pad > tol * 1.4:
+            votes['right'] += 1
+        elif abs(left_pad - right_pad) <= tol and min(left_pad, right_pad) > tol:
+            votes['center'] += 1
+        else:
+            # Prefer left on ambiguity — matches typical academic / manual layout.
+            votes['left'] += 1
+
+    if not votes:
+        return 'left'
+    winner, count = votes.most_common(1)[0]
+    # Require a clear majority for center/right so one short centered line
+    # inside a left-aligned block does not flip the whole paragraph.
+    total = sum(votes.values())
+    if winner in {'center', 'right'} and count < max(1, (total + 1) // 2):
+        return 'left'
+    return winner

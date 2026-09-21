@@ -12,6 +12,7 @@ import aiofiles
 from app.agents.translator import TranslationAgent
 from app.agents.page_repair import PageRepairAgent
 from app.agents.vision_translator import VisionTranslationAgent
+from app.agents.layout_annotator import LayoutAnnotator
 from app.core.config import get_settings
 from app.models.schemas import (
     ChatRequest,
@@ -42,6 +43,7 @@ class DocumentAgent:
         self.renderer = PageRenderer()
         self.translator = TranslationAgent(self.llm)
         self.vision = VisionTranslationAgent(self.llm)
+        self.layout_annotator = LayoutAnnotator(self.llm)
         self.structured = StructuredTranslator(self.llm)
         self.page_repair = PageRepairAgent(self.llm)
         self.qa = QAService()
@@ -239,9 +241,22 @@ class DocumentAgent:
         )
         if not any(b.translate and b.text.strip() for b in blocks):
             raise ValueError("未识别到可翻译文本，暂不支持扫描版 PDF")
+
+        meta.status = "annotating"
+        meta.progress = 8
+        meta.message = "正在标注版面策略（角色 / strategy_id）…"
+        self._save_index()
+        annotate_stats = await self.layout_annotator.annotate_document(
+            blocks, config=config, use_llm=True,
+        )
+        (self._doc_dir(doc_id) / "layout.json").write_text(
+            json.dumps([b.model_dump() for b in blocks], ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+
         aggregate = dict(version=LAYOUT_VERSION, status="in_progress", translated_blocks=0,
                          retained_blocks=[], details=[], page_count=0, protected_regions_checked=0,
-                         translation_mode="vision")
+                         translation_mode="vision", layout_decisions=[], pixel_warnings=[],
+                         layout_annotations=annotate_stats)
         # ── Page-level vision translation with classic text fallback ──
         _TRANSLATE_WORKERS = 6
         _translate_sem = asyncio.Semaphore(_TRANSLATE_WORKERS)
@@ -392,10 +407,19 @@ class DocumentAgent:
                 if entry.get("reason") == "没有有效译文，已保留原文":
                     entry["reason"] = "块级/页级翻译失败，已保留原文（非解析漏块）"
             aggregate["retained_blocks"].extend(report.get("retained_blocks", []))
+            aggregate.setdefault("layout_decisions", []).extend(report.get("layout_decisions", []))
             aggregate["details"] = [
                 f"第 {entry['page']} 页：{entry['reason']}"
                 for entry in aggregate["retained_blocks"]
             ]
+            # Surface a short layout trail in details for TOC / failed fits (easy to scan in UI).
+            for decision in report.get("layout_decisions", []):
+                if decision.get("element") == "toc" or str(decision.get("result", "")).startswith("保留原文"):
+                    aggregate["details"].append(
+                        f"第 {decision.get('page')} 页排版[{decision.get('element')}] "
+                        f"{decision.get('text_preview')} | {decision.get('strategy')} | "
+                        f"align={decision.get('align')} | {decision.get('result')}"
+                    )
             aggregate.setdefault("pixel_warnings", []).extend(report.get("pixel_warnings", []))
             if aggregate.get("pixel_warnings"):
                 aggregate["details"].extend(aggregate["pixel_warnings"])

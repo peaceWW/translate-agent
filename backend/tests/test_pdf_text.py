@@ -4,10 +4,19 @@ from pathlib import Path
 from types import SimpleNamespace
 import fitz
 from app.models.schemas import BBox, BlockType, LayoutBlock, TranslatedBlock
-from app.services.pdf_text import font_control_maps, line_text, repair_cached_controls, repair_legacy_prose_scripts
+from app.services.pdf_text import (
+    font_control_maps,
+    infer_text_align,
+    line_text,
+    repair_cached_controls,
+    repair_legacy_prose_scripts,
+)
 from app.services.math_layout import translated_html
 from app.services.pdf_composer import PDFComposerService
-from app.services.pdf_parser import PDFParserService
+from app.services.pdf_parser import (
+    PDFParserService,
+    _split_line_records_into_paragraphs,
+)
 
 
 class PDFTextTests(unittest.TestCase):
@@ -121,6 +130,99 @@ class PDFTextTests(unittest.TestCase):
         self.assertTrue(radical.meta.get('inline_math'))
         self.assertFalse(display.meta.get('inline_math'))
         self.assertTrue(display.meta.get('display_math'))
+
+    def test_infer_align_left_vs_center(self):
+        page = fitz.Rect(0, 0, 500, 700)
+        wide = fitz.Rect(50, 60, 450, 90)
+        # Left-flush line inside a wide box (Purpose / body).
+        left_raw = {'lines': [{'bbox': (50, 65, 120, 85)}]}
+        self.assertEqual(infer_text_align(left_raw, wide, page), 'left')
+        # Balanced padding → center (cover title).
+        center_raw = {'lines': [{'bbox': (180, 65, 320, 85)}]}
+        self.assertEqual(infer_text_align(center_raw, wide, page), 'center')
+        # Tight wrap + page-centered glyphs (block not in left column).
+        tight = fitz.Rect(180, 65, 320, 85)
+        tight_raw = {'lines': [{'bbox': (180, 65, 320, 85)}]}
+        self.assertEqual(infer_text_align(tight_raw, tight, page), 'center')
+        # Tight wrap + page-left glyphs → left.
+        tight_left = fitz.Rect(50, 65, 120, 85)
+        tight_left_raw = {'lines': [{'bbox': (50, 65, 120, 85)}]}
+        self.assertEqual(infer_text_align(tight_left_raw, tight_left, page), 'left')
+        # Full-width body line in left column (≈ equal page margins) must stay left.
+        body_box = fitz.Rect(72, 100, 540, 140)
+        body_raw = {'lines': [
+            {'bbox': (72, 100, 540, 112)},
+            {'bbox': (72, 114, 496, 126)},
+        ]}
+        self.assertEqual(infer_text_align(body_raw, body_box, fitz.Rect(0, 0, 612, 792)), 'left')
+
+    def test_split_paragraphs_by_gap_and_blank(self):
+        # Soft-wrapped para1 + ghost gap line + para2 (Overview-style).
+        records = [
+            {'text': 'The target design for this flow is a top-level design.',
+             'bbox': [72, 112, 528, 124], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': '45nm. The design used in this document is a PLL circuit.',
+             'bbox': [72, 126, 515, 138], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': 'standard cells, and cell arrays with different sizes.',
+             'bbox': [72, 140, 498, 152], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': 'No abstract cellviews will be used.',
+             'bbox': [72, 154, 196, 166], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': ' ',
+             'bbox': [72, 167, 75, 179], 'empty': True, 'has_sup': False, 'has_sub': False},
+            {'text': 'The document consists of three sections to go through the flow.',
+             'bbox': [72, 181, 525, 193], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': 'setup to more complex and advanced usage.',
+             'bbox': [72, 195, 315, 207], 'empty': False, 'has_sup': False, 'has_sub': False},
+        ]
+        groups = _split_line_records_into_paragraphs(records)
+        self.assertEqual(len(groups), 2)
+        self.assertIn('No abstract', groups[0][-1]['text'])
+        self.assertIn('The document consists', groups[1][0]['text'])
+
+        # Large vertical gap without blank line also splits.
+        gapped = [
+            {'text': 'First paragraph ends here.',
+             'bbox': [72, 100, 400, 112], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': 'Second paragraph starts here.',
+             'bbox': [72, 130, 400, 142], 'empty': False, 'has_sup': False, 'has_sub': False},
+        ]
+        self.assertEqual(len(_split_line_records_into_paragraphs(gapped)), 2)
+
+        # Soft wraps only — stay one paragraph.
+        wrapped = [
+            {'text': 'The target design for this flow is a top-level design. The target',
+             'bbox': [72, 100, 528, 112], 'empty': False, 'has_sup': False, 'has_sub': False},
+            {'text': 'process node is GPDK 45nm.',
+             'bbox': [72, 114, 280, 126], 'empty': False, 'has_sup': False, 'has_sub': False},
+        ]
+        self.assertEqual(len(_split_line_records_into_paragraphs(wrapped)), 1)
+
+    def test_parse_splits_visual_paragraphs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'two_paras.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page(width=500, height=400)
+                # insert_textbox with paragraph break → MuPDF often one block + gap.
+                page.insert_textbox(
+                    fitz.Rect(50, 60, 450, 200),
+                    'The target design for this flow is a top-level design. '
+                    'No abstract cellviews will be used.\n\n'
+                    'The document consists of three sections to go through the flow '
+                    'from a basic setup to more advanced usage.',
+                    fontsize=11,
+                )
+                doc.save(path)
+            blocks = PDFParserService().parse(path, asset_dir=Path(directory) / 'assets')
+            body = [
+                b for b in blocks
+                if b.translate and b.type == BlockType.PARAGRAPH and len(b.text) > 40
+            ]
+            self.assertGreaterEqual(len(body), 2, [b.text[:60] for b in body])
+            joined = ' '.join(b.text for b in body)
+            self.assertIn('top-level design', joined)
+            self.assertIn('three sections', joined)
+            # Distinct vertical bands (not one merged bbox).
+            self.assertLess(body[0].bbox.y1, body[1].bbox.y0 + 2)
 
 
 if __name__ == '__main__':

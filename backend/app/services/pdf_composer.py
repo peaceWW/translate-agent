@@ -2,17 +2,30 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+import logging
 import re
 import unicodedata
 import fitz
 
 from app.services.pdf_runtime import serialized_pdf
 from app.models.schemas import LayoutBlock, TranslatedBlock
-from app.services.math_layout import translated_html
-from app.services.pdf_text import font_control_maps, repair_cached_controls, repair_legacy_prose_scripts
+from app.services.math_layout import (
+    TOC_CSS_RULES,
+    estimate_block_width_pt,
+    translated_html,
+)
+from app.services.layout_strategy import TERMS_CSS_RULES, resolve_compose_plan
+from app.services.pdf_fonts import base_text_css, merge_archives, optimize_pdf_fonts
+from app.services.pdf_text import (
+    font_control_maps,
+    infer_text_align,
+    repair_cached_controls,
+    repair_legacy_prose_scripts,
+)
 from app.services.pdf_artwork import visible_vector_regions
 
-LAYOUT_VERSION = 5
+LAYOUT_VERSION = 14
+logger = logging.getLogger(__name__)
 
 # Overlap thresholds — relative to block area to avoid false positives from
 # tiny edge overlaps that are common in PDF bbox reporting.
@@ -74,6 +87,96 @@ def _shrink_away_from_locks(rect: fitz.Rect, locks: list[fitz.Rect], original: f
     return rect.x1 - rect.x0 >= 24 and rect.y1 - rect.y0 >= 8
 
 
+def _expand_rect_horizontally(
+    rect: fitz.Rect,
+    needed_width: float,
+    page_rect: fitz.Rect,
+    obstacles: list[fitz.Rect],
+    *,
+    symmetric: bool = False,
+) -> fitz.Rect:
+    """Grow ``rect`` sideways so short labels / field lines fit without mid-CJK wraps."""
+    if rect.width >= needed_width - 1:
+        return rect
+    deficit = needed_width - rect.width
+    margin = 12.0
+
+    def _right_room() -> float:
+        room = page_rect.x1 - margin - rect.x1
+        for obs in obstacles:
+            if obs.y1 <= rect.y0 + 1 or obs.y0 >= rect.y1 - 1:
+                continue
+            if obs.x0 >= rect.x1 - 1:
+                room = min(room, obs.x0 - rect.x1 - 1)
+        return max(0.0, room)
+
+    def _left_room() -> float:
+        room = rect.x0 - (page_rect.x0 + margin)
+        for obs in obstacles:
+            if obs.y1 <= rect.y0 + 1 or obs.y0 >= rect.y1 - 1:
+                continue
+            if obs.x1 <= rect.x0 + 1:
+                room = min(room, rect.x0 - obs.x1 - 1)
+        return max(0.0, room)
+
+    if symmetric:
+        half = deficit / 2
+        take_left = min(_left_room(), half)
+        take_right = min(_right_room(), deficit - take_left)
+        # If one side was clipped, try to put remainder on the other side.
+        remain = deficit - take_left - take_right
+        if remain > 0:
+            take_left += min(_left_room() - take_left, remain)
+            remain = deficit - take_left - take_right
+            if remain > 0:
+                take_right += min(_right_room() - take_right, remain)
+        rect.x0 -= take_left
+        rect.x1 += take_right
+        return rect
+
+    take_right = min(_right_room(), deficit)
+    rect.x1 += take_right
+    deficit -= take_right
+    if deficit > 0:
+        take_left = min(_left_room(), deficit)
+        rect.x0 -= take_left
+    return rect
+
+
+def _preview_text(text: str, limit: int = 80) -> str:
+    compact = re.sub(r'\s+', ' ', (text or '').strip())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1] + '…'
+
+
+def _record_layout_decision(report: dict, entry: dict) -> None:
+    """Append a human-readable layout decision for debugging typesetting."""
+    report.setdefault('layout_decisions', []).append(entry)
+    logger.info(
+        "排版判定 page=%s id=%s element=%s type=%s | 译文=%s | 策略=%s sid=%s src=%s | align=%s "
+        "font=%.1f→%.1f(scale=%.2f) lh=%.2f | bbox=(%.0f,%.0f,%.0f,%.0f) | result=%s",
+        entry.get('page'),
+        entry.get('source_id'),
+        entry.get('element'),
+        entry.get('block_type'),
+        entry.get('text_preview'),
+        entry.get('strategy'),
+        entry.get('strategy_id'),
+        entry.get('layout_source'),
+        entry.get('align'),
+        entry.get('font_size_src', 0),
+        entry.get('font_size_used', 0),
+        entry.get('font_scale', 1),
+        entry.get('line_height', 0),
+        entry.get('bbox', (0, 0, 0, 0))[0],
+        entry.get('bbox', (0, 0, 0, 0))[1],
+        entry.get('bbox', (0, 0, 0, 0))[2],
+        entry.get('bbox', (0, 0, 0, 0))[3],
+        entry.get('result'),
+    )
+
+
 class PDFComposerService:
     """Replace text only after successful layout; keep original artwork and page geometry.
 
@@ -119,7 +222,8 @@ class PDFComposerService:
                         combined.insert_pdf(page_doc)
                 combined.set_metadata(source.metadata)
                 combined.set_toc(source.get_toc())
-                combined.save(temporary, garbage=3, deflate=True)
+                optimize_pdf_fonts(combined)
+                combined.save(temporary, garbage=4, deflate=True)
             temporary.replace(output_pdf)
             return output_pdf
         finally:
@@ -131,7 +235,7 @@ class PDFComposerService:
         report = report if report is not None else {}
         report.update(version=LAYOUT_VERSION, status="passed", translated_blocks=0,
                       retained_blocks=[], details=[], page_count=0, protected_regions_checked=0,
-                      pixel_warnings=[])
+                      pixel_warnings=[], layout_decisions=[])
         translation_map = {t.source_id: t for t in translated}
         output_pdf.parent.mkdir(parents=True, exist_ok=True)
         temporary = output_pdf.with_suffix('.building.pdf')
@@ -256,13 +360,85 @@ class PDFComposerService:
                         size = sizes.most_common(1)[0][0] if sizes else block.meta.get('font_size_hint',10)
                         size = max(7, min(size, 28))
                         bold = sum(len(s.get('text','')) for s in spans if 'bold' in s.get('font','').lower()) > sum(len(s.get('text','')) for s in spans)*.5
-                        centered = block.type.value in {'title','section'} or (block.type.value != 'caption' and rect.width > page.rect.width*.65 and rect.y0 < page.rect.height*.25)
+                        # Align from source glyph positions only — never from title/section
+                        # type or "wide + near top" heuristics (those forced Purpose/body center).
+                        meta_align = block.meta.get('align')
+                        if meta_align in {'left', 'center', 'right'}:
+                            source_align = meta_align
+                        else:
+                            source_align = infer_text_align(raw, original_rect, page.rect)
+                        centered = source_align == 'center'
                         # Preserve semantic text, not the source PDF's arbitrary line wraps.
                         text = repair_cached_controls(tb.translated_text.strip(), spans, control_maps)
                         text = repair_legacy_prose_scripts(text, tb.source_text)
+                        # Prefer strategy_id annotated at parse/LLM time; else heuristic.
+                        plan = resolve_compose_plan(
+                            block, text=text, source_text=tb.source_text,
+                        )
+                        toc = plan.toc
+                        terms = plan.terms
+                        keep_breaks = plan.keep_breaks
+                        short_label = plan.short_label
+                        element = plan.element
+                        strategy = plan.strategy_label
+                        bbox_note = 'none'
+                        if plan.widen:
+                            needed = estimate_block_width_pt(text, size)
+                            before = fitz.Rect(rect)
+                            rect = _expand_rect_horizontally(
+                                rect, needed, page.rect, obstacles, symmetric=centered,
+                            )
+                            if abs(rect.width - before.width) > 0.5:
+                                bbox_note = f'widen {before.width:.0f}→{rect.width:.0f}pt'
+                            if not _shrink_away_from_locks(rect, locks, original_rect):
+                                _record_layout_decision(report, {
+                                    'page': block.page,
+                                    'source_id': block.source_id,
+                                    'block_type': block.type.value,
+                                    'element': element,
+                                    'text_preview': _preview_text(text),
+                                    'strategy': strategy,
+                                    'strategy_id': plan.strategy_id,
+                                    'layout_source': block.meta.get('layout_source'),
+                                    'align': 'n/a',
+                                    'font_size_src': size,
+                                    'font_size_used': size,
+                                    'font_scale': 1.0,
+                                    'line_height': 0,
+                                    'bbox': (rect.x0, rect.y0, rect.x1, rect.y1),
+                                    'bbox_adjust': bbox_note,
+                                    'result': '保留原文:与保护区相交',
+                                })
+                                self._retain(report, block, '与公式或图形保护区相交，已保留原文')
+                                continue
                         try:
-                            markup, prose, archive = translated_html(text, size)
+                            markup, prose, archive = translated_html(
+                                text,
+                                size,
+                                toc=toc,
+                                terms=terms,
+                                keep_breaks=keep_breaks,
+                                nowrap=short_label or keep_breaks,
+                            )
                         except (ValueError, RuntimeError):
+                            _record_layout_decision(report, {
+                                'page': block.page,
+                                'source_id': block.source_id,
+                                'block_type': block.type.value,
+                                'element': element,
+                                'text_preview': _preview_text(text),
+                                'strategy': strategy,
+                                'strategy_id': plan.strategy_id,
+                                'layout_source': block.meta.get('layout_source'),
+                                'align': 'n/a',
+                                'font_size_src': size,
+                                'font_size_used': size,
+                                'font_scale': 1.0,
+                                'line_height': 0,
+                                'bbox': (rect.x0, rect.y0, rect.x1, rect.y1),
+                                'bbox_adjust': bbox_note,
+                                'result': '保留原文:行内公式无法排版',
+                            })
                             self._retain(report,block,'行内公式无法可靠排版，已保留原文')
                             continue
                         html = '<div>' + markup + '</div>'
@@ -294,36 +470,101 @@ class PDFComposerService:
                         missing_glyphs = False
                         best_css = None
                         best_floor = None
+                        best_font_scale = 1.0
+                        best_lh = 1.15
+                        best_adj_size = size
+                        # TOC / terms / body prose: never center. Center only for true
+                        # cover-style blocks (not plain paragraph strategy).
+                        if toc or terms or plan.prefer_left:
+                            align = 'left'
+                        elif element == 'paragraph':
+                            # 正文压缩适配：通栏正文一律两端对齐（视觉靠左），禁止居中。
+                            align = 'right' if source_align == 'right' else 'justify'
+                        elif source_align == 'center':
+                            align = 'center'
+                        elif source_align == 'right':
+                            align = 'right'
+                        else:
+                            align = 'justify'
+                        tried = []
+                        fit_archive = merge_archives(archive)
                         for font_scale, lh, sl_override in _COMPRESSION_LEVELS:
                             adj_size = max(7, size * font_scale)
                             floor = sl_override if sl_override is not None else max(.60, min(1, 5.5 / adj_size))
-                            css = (f'* {{margin:0;padding:0}} '
-                                   f'body {{font-family:serif;font-size:{adj_size:.1f}pt;'
-                                   f'line-height:{lh:.2f};color:#000}} '
-                                   f'div {{text-align:{"center" if centered else "justify"};'
-                                   f'font-weight:{"bold" if bold else "normal"}}}')
+                            css = base_text_css(
+                                adj_size, line_height=lh, bold=bold, align=align,
+                            )
+                            if toc:
+                                css += TOC_CSS_RULES
+                            elif terms:
+                                css += TERMS_CSS_RULES
                             with fitz.open() as trial:
                                 trial_page = trial.new_page(width=page.rect.width, height=page.rect.height)
                                 spare, scale = trial_page.insert_htmlbox(
-                                    rect, html, css=css, scale_low=floor, archive=archive,
+                                    rect, html, css=css, scale_low=floor, archive=fit_archive,
                                 )
                                 if spare < 0:
+                                    tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:溢出')
                                     continue  # still doesn't fit — try next level
                                 if not self._contains_text(prose, trial_page.get_text()):
                                     missing_glyphs = True
+                                    tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:缺字')
                                     continue
                                 fitted = True
                                 best_css = css
                                 best_floor = floor
+                                best_font_scale = font_scale
+                                best_lh = lh
+                                best_adj_size = adj_size
+                                tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:成功')
                                 break
                         if not fitted:
                             reason = ('译文字形完整性检查未通过，已保留原文' if missing_glyphs else
                                       '译文超出原区域且无法在可读字号下容纳，已保留原文')
+                            _record_layout_decision(report, {
+                                'page': block.page,
+                                'source_id': block.source_id,
+                                'block_type': block.type.value,
+                                'element': element,
+                                'text_preview': _preview_text(text),
+                                'strategy': strategy,
+                                'strategy_id': plan.strategy_id,
+                                'layout_source': block.meta.get('layout_source'),
+                                'align': align,
+                                'font_size_src': size,
+                                'font_size_used': best_adj_size,
+                                'font_scale': best_font_scale,
+                                'line_height': best_lh,
+                                'bbox': (rect.x0, rect.y0, rect.x1, rect.y1),
+                                'bbox_adjust': bbox_note,
+                                'compress_tried': tried,
+                                'result': f'保留原文:{reason}',
+                            })
                             self._retain(report, block, reason)
                             continue
+                        _record_layout_decision(report, {
+                            'page': block.page,
+                            'source_id': block.source_id,
+                            'block_type': block.type.value,
+                            'element': element,
+                            'text_preview': _preview_text(text),
+                            'strategy': strategy,
+                            'strategy_id': plan.strategy_id,
+                            'layout_source': block.meta.get('layout_source'),
+                            'align': align,
+                            'font_size_src': size,
+                            'font_size_used': best_adj_size,
+                            'font_scale': best_font_scale,
+                            'line_height': best_lh,
+                            'bbox': (rect.x0, rect.y0, rect.x1, rect.y1),
+                            'bbox_adjust': bbox_note,
+                            'compress_tried': tried,
+                            'result': '采用' if best_font_scale >= 0.999 and best_lh >= 1.14
+                                      else f'压缩适配 font×{best_font_scale:.2f} lh={best_lh:.2f}',
+                        })
                         css = best_css
                         floor = best_floor
-                        prepared.append((block,rect,html,css,floor,line_rects,archive,floating))
+                        prepared.append((block,rect,html,css,floor,line_rects,fit_archive,floating))
                     # If two prepared blocks overlap significantly, retain the smaller one
                     # (likely a fragment) rather than dropping both.
                     overlaps_small = set()
@@ -393,7 +634,8 @@ class PDFComposerService:
                     report['status'] = 'needs_review'
                 if report.get('pixel_warnings'):
                     report.setdefault('details', []).extend(report['pixel_warnings'])
-                doc.save(temporary,garbage=3,deflate=True)
+                optimize_pdf_fonts(doc)
+                doc.save(temporary, garbage=4, deflate=True)
             with fitz.open(temporary) as checked, fitz.open(source_pdf) as original:
                 if len(checked) != len(original) or any(a.rect != b.rect for a,b in zip(checked,original)):
                     raise ValueError('页数或页面尺寸发生变化，已阻止导出')

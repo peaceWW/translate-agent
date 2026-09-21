@@ -10,13 +10,91 @@ import fitz  # PyMuPDF
 from app.services.pdf_runtime import serialized_pdf
 from app.models.schemas import BBox, BlockType, LayoutBlock
 from app.services.protection import looks_like_formula, should_translate, SCIENTIFIC_SYMBOL_PATTERN
-from app.services.pdf_text import font_control_maps, line_text
-from app.services.math_layout import visible_prose
+from app.services.pdf_text import font_control_maps, line_text, infer_text_align
+from app.services.math_layout import is_toc_text, visible_prose
 from app.services.pdf_artwork import visible_vector_regions
 
 
 SECTION_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[IVXLC]+\.\s+)[A-Z].+")
 CAPTION_RE = re.compile(r"^(?:Fig\.?|Figure|Table)\s*\.?\s*\d+", re.I)
+
+# Inter-line gap larger than this × typical soft-wrap gap ⇒ paragraph break.
+_PARA_GAP_VS_WRAP = 2.8
+# Absolute floor: gap must also exceed this fraction of line height.
+_PARA_GAP_VS_HEIGHT = 0.65
+
+
+def _line_records(raw_block: dict, control_maps) -> list[dict]:
+    """Preserve empty/whitespace lines — they mark visual paragraph breaks."""
+    records: list[dict] = []
+    for line in raw_block.get("lines", []):
+        span_text = line_text(line, control_maps)
+        bbox = line.get("bbox") or [0, 0, 0, 0]
+        stripped = (span_text or "").strip()
+        width = float(bbox[2]) - float(bbox[0])
+        # MuPDF sometimes leaves a 1–3pt “ghost” line in the paragraph gap.
+        ghost = bool(stripped) and width < 10 and len(stripped) <= 3
+        records.append({
+            "text": span_text,
+            "bbox": bbox,
+            "empty": (not stripped) or ghost,
+            "has_sup": "<sup>" in span_text,
+            "has_sub": "<sub>" in span_text,
+        })
+    return records
+
+
+def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]:
+    """Split one MuPDF text block into visual paragraphs.
+
+    MuPDF often packs multiple prose paragraphs into a single block. We re-split
+    on blank lines and on vertical gaps much larger than soft-wrap leading.
+    """
+    if not records:
+        return []
+    nonempty = [r for r in records if not r["empty"]]
+    if len(nonempty) <= 1:
+        return [nonempty] if nonempty else []
+
+    heights = [max(1.0, r["bbox"][3] - r["bbox"][1]) for r in nonempty]
+    heights_sorted = sorted(heights)
+    median_h = heights_sorted[len(heights_sorted) // 2]
+
+    wrap_gaps: list[float] = []
+    for a, b in zip(nonempty, nonempty[1:]):
+        gap = b["bbox"][1] - a["bbox"][3]
+        if 0 <= gap <= median_h * 0.55:
+            wrap_gaps.append(gap)
+    median_wrap = (
+        sorted(wrap_gaps)[len(wrap_gaps) // 2] if wrap_gaps else median_h * 0.15
+    )
+    gap_threshold = max(median_h * _PARA_GAP_VS_HEIGHT, median_wrap * _PARA_GAP_VS_WRAP, 6.0)
+
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    last_nonempty: dict | None = None
+
+    def flush() -> None:
+        nonlocal current
+        kept = [r for r in current if not r["empty"]]
+        if kept:
+            groups.append(kept)
+        current = []
+
+    for rec in records:
+        if rec["empty"]:
+            # Blank line always ends the current paragraph.
+            if current:
+                flush()
+            continue
+        if last_nonempty is not None:
+            gap = rec["bbox"][1] - last_nonempty["bbox"][3]
+            if gap >= gap_threshold and current:
+                flush()
+        current.append(rec)
+        last_nonempty = rec
+    flush()
+    return groups or ([nonempty] if nonempty else [])
 
 
 class PDFParserService:
@@ -70,64 +148,116 @@ class PDFParserService:
             for bi, raw in enumerate(page_dict.get("blocks", [])):
                 if raw.get("type") != 0:
                     continue  # skip image blocks here (handled above)
-                lines = []
-                has_subscript = False
-                has_superscript = False
-                for line in raw.get("lines", []):
-                    span_text = line_text(line, control_maps)
-                    has_superscript |= '<sup>' in span_text
-                    has_subscript |= '<sub>' in span_text
-                    if span_text.strip():
-                        lines.append(span_text)
-                text = "\n".join(lines).strip()
-                if not text:
-                    continue
+                line_recs = _line_records(raw, control_maps)
+                # TOC / dense leader lists stay one block (row structure matters).
+                preview = "\n".join(r["text"] for r in line_recs if not r["empty"]).strip()
+                if preview and is_toc_text(visible_prose(preview)):
+                    para_groups = [[r for r in line_recs if not r["empty"]]]
+                else:
+                    para_groups = _split_line_records_into_paragraphs(line_recs)
 
-                bbox = raw.get("bbox", [0, 0, 0, 0])
-                plain_text = visible_prose(text)
-                block_type = self._classify(plain_text, bbox, page_height)
-                translate = should_translate(block_type.value) and not looks_like_formula(plain_text)
-                if block_type != BlockType.CAPTION and looks_like_formula(plain_text):
-                    block_type = BlockType.FORMULA
-                    translate = False
+                for part_i, group in enumerate(para_groups):
+                    lines = [r["text"] for r in group]
+                    text = "\n".join(lines).strip()
+                    if not text:
+                        continue
+                    has_subscript = any(r["has_sub"] for r in group)
+                    has_superscript = any(r["has_sup"] for r in group)
+                    xs0 = [r["bbox"][0] for r in group]
+                    ys0 = [r["bbox"][1] for r in group]
+                    xs1 = [r["bbox"][2] for r in group]
+                    ys1 = [r["bbox"][3] for r in group]
+                    bbox = [min(xs0), min(ys0), max(xs1), max(ys1)]
+                    plain_text = visible_prose(text)
+                    block_type = self._classify(plain_text, bbox, page_height)
+                    translate = should_translate(block_type.value) and not looks_like_formula(plain_text)
+                    if block_type != BlockType.CAPTION and looks_like_formula(plain_text):
+                        block_type = BlockType.FORMULA
+                        translate = False
 
-                spans = [s for line in raw.get("lines", []) for s in line.get("spans", [])]
-                rect = fitz.Rect(bbox)
-                # Labels inside diagrams must stay attached to the original artwork.
-                # But guard against oversized drawing clusters that accidentally
-                # encompass text blocks far from the actual artwork.
-                inside_art = any(
-                    r.contains(rect) and r.get_area() < rect.get_area() * 8
-                    for r in image_rects + vector_rects
-                )
-                math_chars = sum(len(s.get("text", "")) for s in spans if any(k in s.get("font", "").lower() for k in ("symbol", "cmmi", "cmsy", "math")))
-                if (inside_art and block_type != BlockType.CAPTION) or not any(c.isalpha() for c in text) or (block_type != BlockType.CAPTION and math_chars > 0 and len(text) < 80 and math_chars / max(len(text), 1) > .30):
-                    translate = False
-                    block_type = BlockType.FIGURE if inside_art else BlockType.FORMULA
-                font_size = self._avg_font_size(raw)
-                if page_index == 0 and bbox[1] < page_height * .25 and font_size > 17:
-                    block_type = BlockType.TITLE
-                blocks.append(
-                    LayoutBlock(
-                        source_id=f"b_{page_index + 1}_{bi + 1}_{uuid4().hex[:6]}",
-                        page=page_index + 1,
-                        type=block_type,
-                        bbox=BBox(x0=bbox[0], y0=bbox[1], x1=bbox[2], y1=bbox[3]),
-                        text=text,
-                        translate=translate,
-                        protected=not translate,
-                        meta={
-                            "font_size_hint": font_size,
-                            "bold": sum(len(s.get("text", "")) for s in spans if "bold" in s.get("font", "").lower()) > len(text) * .5,
-                            "centered": block_type in {BlockType.TITLE, BlockType.SECTION} or rect.width > page.rect.width * .7,
-                            "line_rects": [line["bbox"] for line in raw.get("lines", [])],
-                            "page_width": page.rect.width,
-                            "page_height": page.rect.height,
-                            "has_subscript": has_subscript,
-                            "has_superscript": has_superscript,
-                        },
+                    spans = [
+                        s
+                        for line in raw.get("lines", [])
+                        for s in line.get("spans", [])
+                    ]
+                    # Prefer spans that fall inside this paragraph's vertical band.
+                    y0, y1 = bbox[1], bbox[3]
+                    local_spans = [
+                        s for s in spans
+                        if y0 - 1 <= (s.get("bbox") or [0, 0, 0, 0])[1] <= y1 + 1
+                    ] or spans
+                    rect = fitz.Rect(bbox)
+                    # Labels inside diagrams must stay attached to the original artwork.
+                    # But guard against oversized drawing clusters that accidentally
+                    # encompass text blocks far from the actual artwork.
+                    inside_art = any(
+                        r.contains(rect) and r.get_area() < rect.get_area() * 8
+                        for r in image_rects + vector_rects
                     )
-                )
+                    math_chars = sum(
+                        len(s.get("text", ""))
+                        for s in local_spans
+                        if any(k in s.get("font", "").lower() for k in ("symbol", "cmmi", "cmsy", "math"))
+                    )
+                    if (
+                        (inside_art and block_type != BlockType.CAPTION)
+                        or not any(c.isalpha() for c in text)
+                        or (
+                            block_type != BlockType.CAPTION
+                            and math_chars > 0
+                            and len(text) < 80
+                            and math_chars / max(len(text), 1) > .30
+                        )
+                    ):
+                        translate = False
+                        block_type = BlockType.FIGURE if inside_art else BlockType.FORMULA
+                    font_size = self._avg_font_size_from_spans(local_spans) or self._avg_font_size(raw)
+                    if page_index == 0 and bbox[1] < page_height * .25 and font_size > 17:
+                        block_type = BlockType.TITLE
+                    toc = is_toc_text(plain_text)
+                    # Build a synthetic raw dict for align inference on this slice.
+                    slice_raw = {
+                        "bbox": bbox,
+                        "lines": [
+                            {"bbox": r["bbox"], "spans": [{"text": r["text"], "bbox": r["bbox"], "size": font_size}]}
+                            for r in group
+                        ],
+                    }
+                    align = infer_text_align(slice_raw, rect, page.rect)
+                    sid_suffix = uuid4().hex[:6]
+                    if len(para_groups) == 1:
+                        source_id = f"b_{page_index + 1}_{bi + 1}_{sid_suffix}"
+                    else:
+                        source_id = f"b_{page_index + 1}_{bi + 1}p{part_i + 1}_{sid_suffix}"
+                    blocks.append(
+                        LayoutBlock(
+                            source_id=source_id,
+                            page=page_index + 1,
+                            type=block_type,
+                            bbox=BBox(x0=bbox[0], y0=bbox[1], x1=bbox[2], y1=bbox[3]),
+                            text=text,
+                            translate=translate,
+                            protected=not translate,
+                            meta={
+                                "font_size_hint": font_size,
+                                "bold": sum(
+                                    len(s.get("text", ""))
+                                    for s in local_spans
+                                    if "bold" in s.get("font", "").lower()
+                                ) > len(text) * .5,
+                                "align": align,
+                                "centered": align == "center",
+                                "line_rects": [list(r["bbox"]) for r in group],
+                                "page_width": page.rect.width,
+                                "page_height": page.rect.height,
+                                "has_subscript": has_subscript,
+                                "has_superscript": has_superscript,
+                                "toc": toc,
+                                "paragraph_part": part_i + 1 if len(para_groups) > 1 else None,
+                                "paragraph_of": len(para_groups) if len(para_groups) > 1 else None,
+                            },
+                        )
+                    )
 
         doc.close()
         self._protect_formula_fragments(blocks)
@@ -345,6 +475,11 @@ class PDFParserService:
             for span in line.get("spans", []):
                 if "size" in span:
                     sizes.append(float(span["size"]))
+        return sum(sizes) / len(sizes) if sizes else 0.0
+
+    @staticmethod
+    def _avg_font_size_from_spans(spans: list[dict]) -> float:
+        sizes = [float(s["size"]) for s in spans if "size" in s]
         return sum(sizes) / len(sizes) if sizes else 0.0
 
     def _classify(self, text: str, bbox: list[float], page_height: float) -> BlockType:
