@@ -3,6 +3,7 @@ import re
 
 from app.models.schemas import LayoutBlock, TranslatedBlock, LLMConfig
 from app.services.llm import LLMService
+from app.services.translation_validation import translation_issue, validate_result, is_literal
 from app.services.protection import (
     compare_protected_tokens,
     compare_scientific_symbols,
@@ -170,6 +171,9 @@ class TranslationAgent:
                 protected_hits=extract_protected_tokens(block.text),
             )
 
+        if is_literal(block.text):
+            return validate_result(block, _success_block(block, block.text, extract_protected_tokens(block.text)), target_lang)
+
         if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]', block.text):
             cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', block.text)
             if '\ufffd' in cleaned or not cleaned.strip():
@@ -195,8 +199,11 @@ class TranslationAgent:
             response = await self.llm.chat(prompt, config=cfg, system_prompt=system)
             try:
                 translated = restore_scientific_content(response.strip(), mapping)
+                issue = translation_issue(source, translated, target_lang)
+                if issue:
+                    raise ValueError(issue)
                 _validate_translation(source, translated)
-                return _success_block(block, translated, protected)
+                return validate_result(block, _success_block(block, translated, protected), target_lang)
             except ValueError as exc:
                 last_error = str(exc)
                 if attempt:
@@ -220,8 +227,11 @@ class TranslationAgent:
             response = await self.llm.chat(unmasked, config=cfg, system_prompt=system)
             translated = response.strip()
             translated = re.sub(r'\[\[KEEP_[^\]]+\]\]', '', translated)
+            issue = translation_issue(source, translated, target_lang)
+            if issue:
+                raise ValueError(issue)
             _validate_translation(source, translated)
-            return _success_block(block, translated, protected)
+            return validate_result(block, _success_block(block, translated, protected), target_lang)
         except ValueError as exc:
             last_error = str(exc)
         except Exception as exc:  # noqa: BLE001

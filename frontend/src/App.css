@@ -536,6 +536,31 @@ th {
 .nav-item { font-size:14px; padding:10px 22px; white-space:nowrap; color:var(--muted); }
 .nav-item.active { background:var(--primary-soft); color:#ff99c4; }
 .sidebar-foot { display:none; }
+.app-header { position:sticky; top:0; z-index:100; overflow:visible; box-shadow:0 4px 16px #0002; }
+.app-header .brand { color:var(--ink); text-decoration:none; }
+.app-header .nav { flex:1; min-width:0; overflow-x:auto; align-items:center; padding:4px; scrollbar-width:thin; }
+.app-header .nav-item { flex:0 0 auto; border-radius:8px; border-bottom:2px solid transparent; }
+.app-header .nav-item.active { border-bottom-color:var(--primary); }
+.app-header .document-tab { min-width:0; max-width:360px; }
+.document-tab-label { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (max-width:800px) {
+  .app-header .nav { flex-basis:100%; width:100%; }
+  .app-header .document-tab { max-width:240px; }
+}
+
+.export-dialog {
+  width: min(520px, calc(100vw - 32px));
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+.export-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.export-dialog h2 { margin-top: 0; }
+.export-dialog .header-actions { justify-content: flex-end; }
+.export-filename { overflow-wrap: anywhere; color: var(--muted); margin-bottom: 24px; }
 .main { min-width:0; padding:36px 40px; }
 .page { max-width:1440px; min-width:0; }
 .page-header { align-items:center; margin-bottom:26px; flex-wrap:wrap; }
@@ -661,6 +686,9 @@ select { background:var(--panel); color:var(--ink); border:1px solid var(--line)
 .layout-notice .btn { margin:0 12px; }
 .layout-notice summary { cursor:pointer; }
 .retained-translation { display:block; color:#d6cbbb; max-width:100%; white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0 16px; }
+.reader-processing-details { margin-top:16px; padding:12px 16px; border:1px solid var(--line); border-radius:8px; color:var(--muted); font-size:13px; overflow-wrap:anywhere; }
+.reader-processing-details summary { cursor:pointer; }
+.reader-processing-details p { line-height:1.7; }
 .text-button { background:none; border:0; color:#f0b9d3; text-decoration:underline; cursor:pointer; }
 @media (max-width:800px) { .pdf-controls { gap:8px; } .pdf-scroll-view { height:70vh; min-height:450px; } .pdf-pages { padding:8px; } .pdf-page-pair.dual { min-width:850px; } .pdf-page-pair { gap:10px; } .pdf-workspace .reader-header h1 { font-size:17px; } }
 

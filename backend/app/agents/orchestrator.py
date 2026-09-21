@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import asyncio
+from time import perf_counter
+from app.services.page_pipeline import ordered_pages
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -25,11 +28,16 @@ from app.models.schemas import (
     TranslatedBlock,
 )
 from app.services.llm import LLMService
+from app.services.layout_absorb import apply_semantic_absorbs
+from app.services.layout_rebuild import rebind_cached_translations
+from app.services.translation_validation import validate_page, validate_result, normalized, is_literal
 from app.services.page_renderer import PageRenderer
 from app.services.pdf_composer import PDFComposerService, LAYOUT_VERSION
 from app.services.pdf_parser import PDFParserService
 from app.services.qa import QAService
 from app.services.structured_translator import StructuredTranslator
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentAgent:
@@ -170,6 +178,16 @@ class DocumentAgent:
         temporary.write_text(result.model_dump_json(indent=2), encoding="utf-8")
         temporary.replace(path)
         self._results[result.doc_id] = result
+        if result.status in {'completed', 'failed'}:
+            self._log_quality_result(result)
+
+    @staticmethod
+    def _log_quality_result(result: TranslateResult) -> None:
+        logger.info('内容保真检查 doc_id=%s run_id=%s passed=%s missing_paragraphs=%s',
+                    result.doc_id, result.translation_run_id, result.qa.overall_pass,
+                    result.qa.missing_paragraphs)
+        for detail in result.qa.details:
+            logger.warning('内容保真检查 doc_id=%s: %s', result.doc_id, detail)
 
     def page_pdf_path(self, doc_id: str, page_number: int) -> Path:
         meta = self._docs[doc_id]
@@ -179,7 +197,18 @@ class DocumentAgent:
 
     def begin_translation(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> str:
         meta = self._docs[doc_id]
+        previous = self.get_result(doc_id) if req.repair_only else None
+        previous_layout = self.get_layout(doc_id) if previous else []
+        if req.repair_only and (not previous or meta.target_lang != req.target_lang or meta.source_lang != req.source_lang):
+            raise ValueError("补译需要相同语种的已有翻译任务")
         meta.translation_run_id = uuid4().hex
+        if previous:
+            snapshot = self._doc_dir(doc_id) / 'runs' / meta.translation_run_id / 'retry-source.json'
+            snapshot.parent.mkdir(parents=True, exist_ok=True)
+            snapshot.write_text(json.dumps({
+                'layout': [b.model_dump() for b in previous_layout],
+                'blocks': [b.model_dump() for b in previous.blocks],
+            }, ensure_ascii=False), encoding='utf8')
         meta.translation_model = config.model
         meta.translation_provider = config.provider
         meta.source_lang = req.source_lang
@@ -235,6 +264,8 @@ class DocumentAgent:
         self._save_index()
         pdf_path = self.source_pdf_path(doc_id)
         blocks = await asyncio.to_thread(self.parser.parse, pdf_path, asset_dir=self._doc_dir(doc_id) / "assets")
+        for block in blocks:
+            block.meta["body_font"] = config.body_font
         self._layouts[doc_id] = blocks
         (self._doc_dir(doc_id) / "layout.json").write_text(
             json.dumps([b.model_dump() for b in blocks], ensure_ascii=False, indent=2), encoding="utf-8",
@@ -246,12 +277,15 @@ class DocumentAgent:
         meta.progress = 8
         meta.message = "正在标注版面策略（角色 / strategy_id）…"
         self._save_index()
-        annotate_stats = await self.layout_annotator.annotate_document(
-            blocks, config=config, use_llm=True,
-        )
-        (self._doc_dir(doc_id) / "layout.json").write_text(
-            json.dumps([b.model_dump() for b in blocks], ensure_ascii=False, indent=2), encoding="utf-8",
-        )
+        run_dir = self._doc_dir(doc_id) / "runs" / (meta.translation_run_id or "default")
+        render_dir = run_dir / "page-images"
+        scale = float(getattr(config, "vision_scale", 2.0) or 2.0)
+        retry_cache = None
+        snapshot = run_dir / 'retry-source.json'
+        if req.repair_only and snapshot.exists():
+            retry_cache = json.loads(snapshot.read_text(encoding='utf8'))
+        contexts = [b.model_copy(deep=True) for b in blocks]
+        annotate_stats = dict(pages=0, candidates=0, llm=0, heuristic=0, failed=0)
 
         aggregate = dict(version=LAYOUT_VERSION, status="in_progress", translated_blocks=0,
                          retained_blocks=[], details=[], page_count=0, protected_regions_checked=0,
@@ -266,10 +300,11 @@ class DocumentAgent:
         async def _classic_one(block: LayoutBlock) -> TranslatedBlock:
             async with _translate_sem:
                 try:
-                    return await self.translator.translate_block(
+                    translated = await self.translator.translate_block(
                         block, source_lang=req.source_lang, target_lang=req.target_lang,
                         config=config,
                     )
+                    return validate_result(block, translated, req.target_lang)
                 except Exception as exc:
                     return TranslatedBlock(
                         source_id=block.source_id, page=block.page, type=block.type,
@@ -299,29 +334,68 @@ class DocumentAgent:
         render_dir = run_dir / "page-images"
         scale = float(getattr(config, "vision_scale", 2.0) or 2.0)
 
-        for page_number in range(1, meta.page_count + 1):
-            meta.current_page = page_number
-            meta.status = "translating"
+        chrome_cache = {}  # Per-run: model configuration and target language are frozen.
+        async def prepare_page(page_number):
+            started = perf_counter()
+            aggregate = {}
             page_blocks = [b for b in blocks if b.page == page_number]
+            image_path = render_dir / f"page-{page_number}.png"
+            if use_vision:
+                await asyncio.to_thread(self.renderer.render_page, pdf_path, page_number,
+                                        image_path, scale=scale)
+            rendered = perf_counter()
+            stats = await self.layout_annotator.annotate_page(
+                page_blocks, config=config, use_llm=True,
+                image_path=image_path if use_vision else None,
+                only_uncertain=self.settings.layout_only_uncertain,
+            )
+            annotated = perf_counter()
+            reusable = {}
+            if retry_cache:
+                rebound = rebind_cached_translations(page_blocks,
+                    [LayoutBlock.model_validate(x) for x in retry_cache['layout'] if x['page'] == page_number],
+                    [TranslatedBlock.model_validate(x) for x in retry_cache['blocks'] if x['page'] == page_number])
+                checked = validate_page(page_blocks, rebound, req.target_lang)
+                reusable = {t.source_id: t for t in checked
+                            if t.qa.get('translation_status') in {'translated', 'protected'}}
+                for t in checked:
+                    if t.qa.get('translation_status') == 'merged' and t.qa.get('merged_into') in reusable:
+                        reusable[t.source_id] = t
+            reusable_page = [reusable[b.source_id] for b in page_blocks if b.source_id in reusable]
+            pending_page = [b for b in page_blocks if b.source_id not in reusable]
             total = max(sum(1 for b in page_blocks if b.translate and (b.text or "").strip()), 1)
 
+            cached_results = list(reusable_page)
+            pending_blocks = []
+            for block in pending_page:
+                key = (normalized(block.text), req.target_lang)
+                cached = chrome_cache.get(key) if block.meta.get('chrome') in {'header', 'footer'} else None
+                if cached is not None:
+                    cached_results.append(cached.model_copy(deep=True, update={
+                        'source_id': block.source_id, 'page': block.page, 'source_text': block.text,
+                        'qa': {**cached.qa, 'cached_translation': True},
+                    }))
+                elif block.translate and is_literal(block.text):
+                    cached_results.append(TranslatedBlock(source_id=block.source_id, page=block.page,
+                        type=block.type, source_text=block.text, translated_text=block.text,
+                        translate=True, qa={'translation_status': 'protected'}))
+                else:
+                    pending_blocks.append(block)
+
             if use_vision:
-                meta.message = (
-                    f"正在视觉翻译第 {page_number}/{meta.page_count} 页"
-                    f"（页图 + 区块对齐，失败将回退文本翻译）"
-                )
-                self._save_index()
                 image_path = render_dir / f"page-{page_number}.png"
-                await asyncio.to_thread(
-                    self.renderer.render_page, pdf_path, page_number, image_path, scale=scale,
-                )
+                if not image_path.exists():
+                    await asyncio.to_thread(
+                        self.renderer.render_page, pdf_path, page_number, image_path, scale=scale,
+                    )
                 page_results = await self.vision.translate_page(
-                    page_blocks,
+                    pending_blocks,
                     image_path,
                     source_lang=req.source_lang,
                     target_lang=req.target_lang,
                     config=config,
                 )
+                page_results = validate_page(page_blocks, page_results + cached_results, req.target_lang)
                 vision_ok = sum(
                     1 for tb in page_results
                     if tb.translate and tb.qa.get("vision") is True
@@ -332,110 +406,153 @@ class DocumentAgent:
                     1 for tb in page_results if tb.translated_text.startswith("[翻译失败:")
                 )
                 if failed_before:
-                    meta.message = (
-                        f"第 {page_number}/{meta.page_count} 页：视觉漏译 {failed_before} 段，"
-                        f"正在文本回退…"
-                    )
-                    self._save_index()
                     page_results = await _fallback_failed(page_blocks, page_results)
                     aggregate.setdefault("text_fallbacks", 0)
                     aggregate["text_fallbacks"] += failed_before
+                # Merge √ / continuation scraps so Composer does not drop the
+                # complete Chinese translation as a "smaller overlapping block".
+                page_results = apply_semantic_absorbs(page_blocks, page_results)
             else:
                 aggregate["translation_mode"] = "text"
-                meta.message = (
-                    f"正在文本翻译第 {page_number}/{meta.page_count} 页"
-                    f"（未配置视觉模型，使用结构化 segments）"
-                )
-                self._save_index()
                 page_results = await self.structured.translate_page_units(
-                    page_blocks,
+                    pending_blocks,
                     source_lang=req.source_lang,
                     target_lang=req.target_lang,
                     config=config,
                     translate_block_fn=_classic_one,
                 )
+                page_results.extend(cached_results)
 
+            page_results = validate_page(page_blocks, page_results, req.target_lang)
+            if not use_vision:
+                page_results = await _fallback_failed(page_blocks, page_results)
             failed = sum(
                 1 for tb in page_results
                 if tb.translated_text.startswith('[翻译失败:')
             )
             if failed:
-                meta.message = (
-                    f"第 {page_number}/{meta.page_count} 页：{failed} 段失败，正在页级补救…"
-                )
-                self._save_index()
-                prev_blocks = [b for b in blocks if b.page == page_number - 1]
-                next_blocks = [b for b in blocks if b.page == page_number + 1]
+                prev_blocks = [b for b in contexts if b.page == page_number - 1]
+                next_blocks = [b for b in contexts if b.page == page_number + 1]
                 page_results, repaired = await self.page_repair.repair_page(
                     page_blocks, page_results,
                     source_lang=req.source_lang, target_lang=req.target_lang,
                     config=config, prev_blocks=prev_blocks, next_blocks=next_blocks,
                 )
+                page_results = validate_page(page_blocks, page_results, req.target_lang)
                 failed = sum(1 for tb in page_results if tb.translated_text.startswith('[翻译失败:'))
                 if repaired:
                     aggregate.setdefault('page_repairs', 0)
                     aggregate['page_repairs'] += repaired
+            layout_by_id = {b.source_id: b for b in page_blocks}
+            for tb in page_results:
+                block = layout_by_id[tb.source_id]
+                if block.meta.get('chrome') in {'header', 'footer'} and tb.qa.get('translation_status') == 'translated':
+                    chrome_cache[(normalized(block.text), req.target_lang)] = tb.model_copy(deep=True)
             absorbed = sum(1 for tb in page_results if tb.translated_text.startswith('[MERGED_INTO:'))
             if absorbed:
                 aggregate.setdefault('semantic_merges', 0)
                 aggregate['semantic_merges'] += absorbed
-            meta.progress = 5 + 90 * ((page_number - 1) + .8) / meta.page_count
-            if failed:
-                meta.message = (
-                    f"第 {page_number}/{meta.page_count} 页：已翻译 {total - failed}/{total} 段"
-                    f"（{failed} 段仍失败，将保留原文）"
-                )
-            else:
-                meta.message = f"第 {page_number}/{meta.page_count} 页：已翻译 {total}/{total} 段"
-            self._save_index()
-            meta.status = "composing"
-            meta.message = f"正在校验并排版第 {page_number}/{meta.page_count} 页（Anchor/Flow）"
-            self._save_index()
-            report = {}
-            # Native PDF work must not block the event loop serving progress requests.
-            await asyncio.to_thread(self.composer.compose_page, pdf_path,
-                                    self.page_pdf_path(doc_id, page_number), page_number,
-                                    page_blocks, page_results, report=report)
-            result.blocks.extend(page_results)
-            result.qa = self.qa.check(result.blocks)
-            for key in ("translated_blocks", "protected_regions_checked"):
-                aggregate[key] += report.get(key, 0)
-            if report.get('absorbed_blocks'):
-                aggregate.setdefault('absorbed_blocks', 0)
-                aggregate['absorbed_blocks'] += report['absorbed_blocks']
-            for entry in report.get("retained_blocks", []):
-                if entry.get("reason") == "没有有效译文，已保留原文":
-                    entry["reason"] = "块级/页级翻译失败，已保留原文（非解析漏块）"
-            aggregate["retained_blocks"].extend(report.get("retained_blocks", []))
-            aggregate.setdefault("layout_decisions", []).extend(report.get("layout_decisions", []))
-            aggregate["details"] = [
-                f"第 {entry['page']} 页：{entry['reason']}"
-                for entry in aggregate["retained_blocks"]
-            ]
-            # Surface a short layout trail in details for TOC / failed fits (easy to scan in UI).
-            for decision in report.get("layout_decisions", []):
-                if decision.get("element") == "toc" or str(decision.get("result", "")).startswith("保留原文"):
-                    aggregate["details"].append(
-                        f"第 {decision.get('page')} 页排版[{decision.get('element')}] "
-                        f"{decision.get('text_preview')} | {decision.get('strategy')} | "
-                        f"align={decision.get('align')} | {decision.get('result')}"
+            timings = dict(render=round(rendered-started, 3),
+                           annotate=round(annotated-rendered, 3),
+                           translate=round(perf_counter()-annotated, 3))
+            logger.info("page preparation doc=%s run=%s page=%s timings=%s", doc_id,
+                        meta.translation_run_id, page_number, timings)
+            return page_blocks, page_results, aggregate, stats, timings, total, failed
+
+        meta.status = "translating"
+        meta.current_page = 1
+        meta.message = "正在识别并翻译页面…"
+        self._save_index()
+        async with ordered_pages(prepare_page, meta.page_count, self.settings.page_concurrency) as prepared:
+            async for page_number, values in prepared:
+                page_blocks, page_results, counts, stats, timings, total, failed = values
+                meta.current_page = page_number
+                for key, value in counts.items():
+                    if isinstance(value, (int, float)):
+                        aggregate[key] = aggregate.get(key, 0) + value
+                    else:
+                        aggregate[key] = value
+                annotate_stats['pages'] += 1
+                for key in ('candidates', 'llm', 'heuristic', 'failed'):
+                    annotate_stats[key] += stats.get(key, 0)
+                compose_started = perf_counter()
+                meta.progress = 5 + 90 * ((page_number - 1) + .8) / meta.page_count
+                if failed:
+                    meta.message = (
+                        f"第 {page_number}/{meta.page_count} 页：已翻译 {total - failed}/{total} 段"
+                        f"（{failed} 段仍失败，将保留原文）"
                     )
-            aggregate.setdefault("pixel_warnings", []).extend(report.get("pixel_warnings", []))
-            if aggregate.get("pixel_warnings"):
-                aggregate["details"].extend(aggregate["pixel_warnings"])
-            aggregate["page_count"] = page_number
-            aggregate["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate["pixel_warnings"] else "in_progress"
-            result.layout_report = dict(aggregate)
-            meta.progress = 5 + 90 * page_number / meta.page_count
-            meta.message = f"已完成 {page_number}/{meta.page_count} 页，可查看已完成页面"
-            result.status = "translating"
-            result.progress = meta.progress
-            result.message = meta.message
-            self._save_result(result)
-            # Publish only after the checked PDF and its result are durably available.
-            meta.completed_pages.append(page_number)
-            self._save_index()
-            await asyncio.sleep(0)
+                else:
+                    meta.message = f"第 {page_number}/{meta.page_count} 页：已翻译 {total}/{total} 段"
+                self._save_index()
+                meta.status = "composing"
+                meta.message = f"正在校验并排版第 {page_number}/{meta.page_count} 页（Anchor/Flow）"
+                self._save_index()
+                report = {}
+                # Native PDF work must not block the event loop serving progress requests.
+                await asyncio.to_thread(self.composer.compose_page, pdf_path,
+                                        self.page_pdf_path(doc_id, page_number), page_number,
+                                        page_blocks, page_results, report=report)
+                timings['compose'] = round(perf_counter() - compose_started, 3)
+                aggregate.setdefault('page_timings', []).append(dict(page=page_number, **timings))
+                logger.info("page completed doc=%s run=%s page=%s timings=%s", doc_id,
+                            meta.translation_run_id, page_number, timings)
+                # Persist only fully prepared pages; other workers may be annotating.
+                (self._doc_dir(doc_id) / "layout.json").write_text(
+                    json.dumps([b.model_dump() for b in blocks if b.page <= page_number],
+                               ensure_ascii=False, indent=2), encoding="utf8")
+                result.blocks.extend(page_results)
+                result.qa = self.qa.check(result.blocks, target_lang=req.target_lang)
+                for key in ("translated_blocks", "protected_regions_checked"):
+                    aggregate[key] += report.get(key, 0)
+                if report.get('absorbed_blocks'):
+                    aggregate.setdefault('absorbed_blocks', 0)
+                    aggregate['absorbed_blocks'] += report['absorbed_blocks']
+                for entry in report.get("retained_blocks", []):
+                    if entry.get("reason") == "没有有效译文，已保留原文":
+                        entry["reason"] = "块级/页级翻译失败，已保留原文（非解析漏块）"
+                aggregate["retained_blocks"].extend(report.get("retained_blocks", []))
+                aggregate.setdefault("layout_decisions", []).extend(report.get("layout_decisions", []))
+                aggregate.setdefault("block_outcomes", []).extend(report.get("block_outcomes", []))
+                counts = {}
+                for item in aggregate["block_outcomes"]:
+                    key = f"{item['translation_status']}/{item['layout_status']}"
+                    counts[key] = counts.get(key, 0) + 1
+                aggregate["coverage_counts"] = counts
+                aggregate["details"] = [
+                    f"第 {entry['page']} 页：{entry['reason']}"
+                    for entry in aggregate["retained_blocks"]
+                ]
+                # Surface a short layout trail in details for TOC / failed fits (easy to scan in UI).
+                for decision in report.get("layout_decisions", []):
+                    if decision.get("element") == "toc" or str(decision.get("result", "")).startswith("保留原文"):
+                        aggregate["details"].append(
+                            f"第 {decision.get('page')} 页排版[{decision.get('element')}] "
+                            f"{decision.get('text_preview')} | {decision.get('strategy')} | "
+                            f"align={decision.get('align')} | {decision.get('result')}"
+                        )
+                aggregate.setdefault("pixel_warnings", []).extend(report.get("pixel_warnings", []))
+                aggregate.setdefault("style_warnings", []).extend(report.get("style_warnings", []))
+                if aggregate.get("pixel_warnings"):
+                    aggregate["details"].extend(aggregate["pixel_warnings"])
+                aggregate["page_count"] = page_number
+                aggregate["details"].extend(
+                    f"第 {entry['page']} 页：{entry['reason']}" for entry in aggregate["style_warnings"]
+                )
+                aggregate["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate["pixel_warnings"] or aggregate["style_warnings"] else "in_progress"
+                result.layout_report = dict(aggregate)
+                meta.progress = 5 + 90 * page_number / meta.page_count
+                meta.message = f"已完成 {page_number}/{meta.page_count} 页，可查看已完成页面"
+                result.status = "translating"
+                result.progress = meta.progress
+                result.message = meta.message
+                self._save_result(result)
+                # Publish only after the checked PDF and its result are durably available.
+                meta.completed_pages.append(page_number)
+                meta.current_page = min(page_number + 1, meta.page_count)
+                meta.status = "translating"
+                self._save_index()
+                await asyncio.sleep(0)
 
         meta.status = "composing"
         meta.current_page = None
@@ -443,7 +560,7 @@ class DocumentAgent:
         self._save_index()
         await asyncio.to_thread(self.composer.assemble_pages, pdf_path, self.output_pdf_path(doc_id),
                                 [self.page_pdf_path(doc_id, p) for p in meta.completed_pages])
-        result.layout_report["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate.get("pixel_warnings") else "passed"
+        result.layout_report["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate.get("pixel_warnings") or aggregate.get("style_warnings") else "passed"
         if result.layout_report["status"] == "needs_review":
             result.qa.overall_pass = False
             result.qa.details.append("排版检查存在保留原文或保护区差异，请查看排版检查")
@@ -467,24 +584,29 @@ class DocumentAgent:
             raise ValueError("尚无可重排的译文")
         old = [b.model_copy(deep=True) for b in self.get_layout(doc_id)]
         fresh = self.parser.parse(self.source_pdf_path(doc_id), self._doc_dir(doc_id) / "assets")
-        for block in old:
-            # Normalization fixes can change text/tags while the source geometry
-            # remains identical. Match that geometry so old jobs get the fixes too.
-            candidates = [b for b in fresh if b.page == block.page and
-                          max(abs(getattr(b.bbox, k) - getattr(block.bbox, k))
-                              for k in ('x0', 'y0', 'x1', 'y1')) < 1]
-            if candidates:
-                match = min(candidates, key=lambda b: abs(b.bbox.x0-block.bbox.x0)+abs(b.bbox.y0-block.bbox.y0))
-                block.bbox = match.bbox
-                block.meta = match.meta
-                block.type = match.type
-                block.translate = match.translate
-                block.protected = match.protected
+        font_profile = self.llm.load_config().body_font
+        for block in fresh:
+            block.meta["body_font"] = font_profile
+        for page in sorted({b.page for b in fresh}):
+            self.layout_annotator.annotate_page_heuristic([b for b in fresh if b.page == page])
+        rebound = rebind_cached_translations(fresh, old, result.blocks)
+        rebound = validate_page(fresh, rebound, meta.target_lang)
         report = {}
-        self.composer.compose(self.source_pdf_path(doc_id), self.output_pdf_path(doc_id), old, result.blocks, report=report)
+        self.composer.compose(self.source_pdf_path(doc_id), self.output_pdf_path(doc_id),
+                              fresh, rebound, report=report)
+        result.blocks = rebound
+        self._layouts[doc_id] = fresh
+        (self._doc_dir(doc_id) / "layout.json").write_text(
+            json.dumps([b.model_dump() for b in fresh], ensure_ascii=False, indent=2), encoding="utf-8",
+        )
         result.output_pdf = str(self.output_pdf_path(doc_id))
         result.layout_report = report
+        result.qa = self.qa.check(rebound, target_lang=meta.target_lang)
+        if report['status'] != 'passed':
+            result.qa.overall_pass = False
+            result.qa.details.append('重排存在保留原文或样式告警，请查看排版报告')
         result.message = "重排完成" if report['status'] == 'passed' else "重排完成（部分区域保留原文，请核对）"
+        self._log_quality_result(result)
         (self._doc_dir(doc_id) / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
         self._results[doc_id] = result
         meta.output_ready = True
@@ -551,8 +673,9 @@ class DocumentAgent:
                 target_lang=target_lang,
             )
 
+        tb = validate_result(block, tb, target_lang)
         new_blocks = [tb if b.source_id == source_id else b for b in result.blocks]
-        qa = self.qa.check(new_blocks)
+        qa = self.qa.check(new_blocks, target_lang=target_lang)
         result.blocks = new_blocks
         result.qa = qa
         (self._doc_dir(doc_id) / "result.json").write_text(
@@ -575,6 +698,7 @@ class DocumentAgent:
                 meta.output_ready = False
         result.layout_report = report
         (self._doc_dir(doc_id) / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
+        self._log_quality_result(result)
         self._save_index()
         self._results[doc_id] = result
         return tb

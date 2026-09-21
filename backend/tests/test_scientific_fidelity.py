@@ -175,8 +175,8 @@ class ScientificFidelityTests(unittest.TestCase):
             source = prompt.split('原文：\n',1)[1].split('\n上次输出',1)[0].strip()
             if len(calls) == 1:
                 # Invent a strict symbol while keeping all KEEP markers intact.
-                return '∑ ' + source
-            return source
+                return '图示 ∑ ' + source
+            return '图示 ' + source
         agent = TranslationAgent(SimpleNamespace(chat=chat))
         result = asyncio.run(agent.translate_block(block,source_lang='en',target_lang='zh',config=LLMConfig()))
         self.assertEqual(len(calls), 2)

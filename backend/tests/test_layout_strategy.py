@@ -418,7 +418,7 @@ class LayoutStrategyTests(unittest.TestCase):
         )
         self.assertEqual(merge_soft_wrapped_paragraphs([finished, nxt]), 0)
 
-    def test_header_stays_one_line_and_body_is_two_points_smaller(self):
+    def test_header_stays_one_line_and_body_preserves_source_size(self):
         header = "Virtuoso APR- Chip Assembly Routing for Mature Nodes: RAK"
         body_src = "To locate the violations, go to the Annotation Browser."
         body_zh = "要定位违规项，请前往注释浏览器。"
@@ -463,7 +463,7 @@ class LayoutStrategyTests(unittest.TestCase):
             result = [
                 TranslatedBlock(
                     source_id="hdr", page=1, type=BlockType.PARAGRAPH,
-                    source_text=header, translated_text=header, translate=True,
+                    source_text=header, translated_text="Virtuoso APR- 成熟节点芯片组装布线：RAK", translate=True,
                 ),
                 TranslatedBlock(
                     source_id="body", page=1, type=BlockType.PARAGRAPH,
@@ -473,7 +473,7 @@ class LayoutStrategyTests(unittest.TestCase):
             report = {}
             PDFComposerService().compose(path, root / "out.pdf", blocks, result, report=report)
             decisions = {d["source_id"]: d for d in report["layout_decisions"]}
-            self.assertEqual(decisions["body"]["font_size_src"], 10.0)
+            self.assertEqual(decisions["body"]["font_size_src"], 12.0)
             self.assertEqual(decisions["hdr"]["align"], "center")
             self.assertNotIn("保留原文", decisions["hdr"]["result"])
             with fitz.open(root / "out.pdf") as doc:
@@ -504,7 +504,7 @@ class LayoutStrategyTests(unittest.TestCase):
         self.assertTrue(block.meta["style"]["locked"])
         self.assertTrue(block.meta["style"]["single_line"])
         self.assertEqual(body.meta.get("style_code"), "body")
-        self.assertEqual(body.meta["style"]["font_size"], 10.0)
+        self.assertEqual(body.meta["style"]["font_size"], 12.0)
         plan = resolve_compose_plan(block, text="APR- 成熟节点的芯片组装布线", source_text=text)
         self.assertEqual(plan.strategy_id, StrategyId.HEADING.value)
         self.assertFalse(plan.terms)

@@ -15,15 +15,21 @@ export default function HomePage() {
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => {
     let active = true
+    let timer: number | undefined
+    void api.getPublicConfig().then(cfg => {
+      if (active) setModel(`${cfg.provider} / ${cfg.model}`)
+    }).catch(() => { if (active) setModel('未能加载模型') })
     const refresh = async () => {
+      let delay = 15000
       try {
-        const [items, cfg] = await Promise.all([api.listDocs(), api.getPublicConfig()])
-        if (active) { setDocs(items); setModel(`${cfg.provider} / ${cfg.model}`) }
+        const items = await api.listDocs()
+        if (active) setDocs(items)
+        if (items.some(item => isRunning(item.status))) delay = 3000
       } catch (e) { if (active) setError(e instanceof Error ? e.message : '加载失败') }
+      finally { if (active) timer = window.setTimeout(() => void refresh(), delay) }
     }
     void refresh()
-    const timer = window.setInterval(() => void refresh(), 3000)
-    return () => { active = false; clearInterval(timer) }
+    return () => { active = false; window.clearTimeout(timer) }
   }, [])
   const upload = async (files: FileList | null) => {
     if (!files?.length || busy) return

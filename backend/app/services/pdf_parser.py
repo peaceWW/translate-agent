@@ -13,7 +13,7 @@ from app.services.protection import looks_like_formula, should_translate, SCIENT
 from app.services.pdf_text import font_control_maps, line_text, infer_text_align
 from app.services.math_layout import is_toc_text, visible_prose
 from app.services.pdf_artwork import visible_vector_regions
-from app.services.layout_strategy import is_terms_abbrev_key
+from app.services.layout_strategy import is_terms_abbrev_key, is_terms_heading
 
 
 SECTION_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[IVXLC]+\.\s+)[A-Z].+")
@@ -74,7 +74,7 @@ def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]
     """Split one MuPDF text block into visual paragraphs.
 
     MuPDF often packs multiple prose paragraphs into a single block. We re-split
-    on blank lines and on vertical gaps much larger than soft-wrap leading.
+    on blank lines, large vertical gaps, and a new indented prose sentence.
     """
     if not records:
         return []
@@ -95,6 +95,28 @@ def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]
         sorted(wrap_gaps)[len(wrap_gaps) // 2] if wrap_gaps else median_h * 0.15
     )
     gap_threshold = max(median_h * _PARA_GAP_VS_HEIGHT, median_wrap * _PARA_GAP_VS_WRAP, 6.0)
+    # IEEE-style columns separate paragraphs by first-line indentation, often
+    # with exactly the same leading as a wrapped line. Require a repeated left
+    # edge and a return to it, so centered equations / hanging lists do not split.
+    left = min(float(r['bbox'][0]) for r in nonempty)
+    aligned = sum(abs(r['bbox'][0] - left) <= 2 for r in nonempty)
+    positions = {id(r): i for i, r in enumerate(nonempty)}
+
+    def starts_indented_paragraph(rec, previous):
+        i = positions[id(rec)]
+        following = nonempty[i + 1] if i + 1 < len(nonempty) else None
+        indent = rec['bbox'][0] - left
+        previous_text = visible_prose(previous['text']).rstrip()
+        text = visible_prose(rec['text']).lstrip()
+        return bool(aligned >= 2 and following
+            and .6 * median_h <= indent <= 2.2 * median_h
+            and abs(previous['bbox'][0] - left) <= 2
+            and abs(following['bbox'][0] - left) <= 2
+            and 0 <= rec['bbox'][1] - previous['bbox'][3] < gap_threshold
+            and 0 <= following['bbox'][1] - rec['bbox'][3] < gap_threshold
+            and re.search(r'[.!?。！？]["\u201d\u2019)\]]?$', previous_text)
+            and re.match(r'[A-Z\u3400-\u9fff]', text)
+            and len(re.findall(r'[A-Za-z]{2,}', text)) >= 3)
 
     groups: list[list[dict]] = []
     current: list[dict] = []
@@ -115,7 +137,10 @@ def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]
             continue
         if last_nonempty is not None:
             gap = rec["bbox"][1] - last_nonempty["bbox"][3]
-            if gap >= gap_threshold and current:
+            indented = starts_indented_paragraph(rec, last_nonempty)
+            if (gap >= gap_threshold or indented) and current:
+                if indented:
+                    rec['paragraph_break_before'] = 'indent'
                 flush()
         current.append(rec)
         last_nonempty = rec
@@ -182,6 +207,18 @@ class PDFParserService:
                 else:
                     para_groups = _split_line_records_into_paragraphs(line_recs)
 
+                # A right-aligned page number is an independent anchor, even
+                # when MuPDF groups it with copyright text on the same baseline.
+                separated = []
+                for group in para_groups:
+                    numbers = [r for r in group if r['bbox'][1] > page_height * .88
+                               and re.fullmatch(r'(?:Page\s+)?\d+', r['text'].strip(), re.I)]
+                    body = [r for r in group if r not in numbers]
+                    if body:
+                        separated.append(body)
+                    separated.extend([[r] for r in numbers])
+                para_groups = separated
+
                 for part_i, group in enumerate(para_groups):
                     lines = [r["text"] for r in group]
                     text = "\n".join(lines).strip()
@@ -196,6 +233,9 @@ class PDFParserService:
                     bbox = [min(xs0), min(ys0), max(xs1), max(ys1)]
                     plain_text = visible_prose(text)
                     block_type = self._classify(plain_text, bbox, page_height)
+                    if group[0].get('paragraph_break_before') == 'indent':
+                        # "Fig. 2 gives ..." is a prose paragraph, not a caption.
+                        block_type = BlockType.PARAGRAPH
                     translate = should_translate(block_type.value) and not looks_like_formula(plain_text)
                     if block_type != BlockType.CAPTION and looks_like_formula(plain_text):
                         block_type = BlockType.FORMULA
@@ -211,6 +251,8 @@ class PDFParserService:
                     local_spans = [
                         s for s in spans
                         if y0 - 1 <= (s.get("bbox") or [0, 0, 0, 0])[1] <= y1 + 1
+                        and bbox[0] - 1 <= (s.get('bbox') or [0, 0, 0, 0])[0] < bbox[2]
+                        and (s.get('text') or '').strip()
                     ] or spans
                     rect = fitz.Rect(bbox)
                     # Labels inside diagrams must stay attached to the original artwork.
@@ -251,6 +293,13 @@ class PDFParserService:
                     font_size = self._avg_font_size_from_spans(local_spans) or self._avg_font_size(raw)
                     if page_index == 0 and bbox[1] < page_height * .25 and font_size > 17:
                         block_type = BlockType.TITLE
+                    if (is_terms_heading(plain_text) or (
+                        font_size >= 16 and len(plain_text) < 120
+                        and '\n' not in plain_text
+                        and not plain_text.rstrip().endswith(('.', ';'))
+                        and any('bold' in s.get('font', '').lower() for s in local_spans)
+                    )) and block_type not in {BlockType.HEADER, BlockType.FOOTER, BlockType.PAGE_NUMBER}:
+                        block_type = BlockType.SECTION
                     toc = is_toc_text(plain_text)
                     # Build a synthetic raw dict for align inference on this slice.
                     slice_raw = {
@@ -277,11 +326,16 @@ class PDFParserService:
                             protected=not translate,
                             meta={
                                 "font_size_hint": font_size,
-                                "bold": sum(
-                                    len(s.get("text", ""))
-                                    for s in local_spans
-                                    if "bold" in s.get("font", "").lower()
-                                ) > len(text) * .5,
+                                "source_font_size": font_size,
+                                "bold": bool(local_spans) and all(
+                                    'bold' in s.get('font', '').lower() for s in local_spans),
+                                "inline_styles": [
+                                    {"text": span.get('text', '').strip(),
+                                     "bold": 'bold' in span.get('font', '').lower(),
+                                     "color": int(span.get('color', 0))}
+                                    for span in local_spans if (span.get('text') or '').strip()
+                                    and ('bold' in span.get('font', '').lower() or span.get('color', 0))
+                                ],
                                 "align": align,
                                 "centered": align == "center",
                                 "line_rects": [list(r["bbox"]) for r in group],
@@ -292,11 +346,19 @@ class PDFParserService:
                                 "toc": toc,
                                 "paragraph_part": part_i + 1 if len(para_groups) > 1 else None,
                                 "paragraph_of": len(para_groups) if len(para_groups) > 1 else None,
+                                "paragraph_break_before": group[0].get('paragraph_break_before'),
+                                "first_line_indent": max(0.0, float(group[0]['bbox'][0]) - bbox[0]),
                             },
                         )
                     )
 
         doc.close()
+        from app.services.document_structure import is_shell_block
+        for block in blocks:
+            if is_shell_block(block.text):
+                block.translate = False
+                block.protected = True
+                block.meta['literal_kind'] = 'shell_command'
         self._attach_inline_icons(blocks)
         self._protect_formula_fragments(blocks)
         self._lock_display_equations(blocks)
@@ -344,7 +406,36 @@ class PDFParserService:
                     if gap < best_gap:
                         best_gap = gap
                         host, host_line, host_i = tb, (x0, y0, x1, y1), i
-            if host is None or host_line is None:
+            if host is None:
+                # Wrapped icon: "... icon (" followed by a small image and ").".
+                # Require both an open parenthesis and a nearby closing fragment.
+                candidates = [b for b in blocks if b.page == fig.page and b.translate
+                              and b.text.rstrip().endswith(('(', '（'))
+                              and -1 <= fig.bbox.y0 - b.bbox.y1 <= 16
+                              and abs(fig.bbox.x0 - b.bbox.x0) <= 8]
+                tails = [b for b in blocks if b.page == fig.page
+                         and re.fullmatch(r'[)）][.。]?', b.text.strip())
+                         and -2 <= b.bbox.x0 - fig.bbox.x1 <= 16
+                         and abs((b.bbox.y0 + b.bbox.y1) / 2 - cy) <= 10]
+                if candidates and tails:
+                    host = min(candidates, key=lambda b: abs(fig.bbox.y0-b.bbox.y1))
+                    tail = min(tails, key=lambda b: abs(b.bbox.x0-fig.bbox.x1))
+                    idx = len(host.meta.get('inline_icons') or [])
+                    host.text += f'[[ICON:{idx}]]' + tail.text.strip()
+                    host.meta.setdefault('line_rects', []).extend(tail.meta.get('line_rects') or [])
+                    host.bbox.y1 = max(host.bbox.y1, tail.bbox.y1, fig.bbox.y1)
+                    tail.translate = False
+                    tail.protected = False
+                    tail.meta.update(merge_into=host.source_id, layout_absorb=True, inline_math=True)
+                    host.meta.setdefault('inline_icons', []).append({
+                        'id': idx, 'image_path': fig.image_path,
+                        'bbox': [fig.bbox.x0, fig.bbox.y0, fig.bbox.x1, fig.bbox.y1],
+                        'width': round(w, 2), 'height': round(h, 2),
+                    })
+                    fig.meta['inline_image'] = True
+                    fig.protected = False
+                continue
+            if host_line is None:
                 continue
             fig.meta["inline_image"] = True
             fig.protected = False
@@ -363,6 +454,8 @@ class PDFParserService:
             x0, _, x1, _ = host_line
             beside_right = fig.bbox.x0 >= x1 - 1
             beside_left = fig.bbox.x1 <= x0 + 1
+            if beside_left:
+                host.meta.update(align="left", centered=False)
             if not parts:
                 parts = [marker]
             else:
@@ -587,11 +680,19 @@ class PDFParserService:
 
     @staticmethod
     def _avg_font_size_from_spans(spans: list[dict]) -> float:
-        sizes = [float(s["size"]) for s in spans if "size" in s]
-        return sum(sizes) / len(sizes) if sizes else 0.0
+        # Whitespace in a larger face must not inflate a paragraph's size.
+        sizes: dict[float, int] = {}
+        for span in spans:
+            weight = len((span.get('text') or '').strip())
+            if weight and 'size' in span:
+                size = round(float(span['size']), 2)
+                sizes[size] = sizes.get(size, 0) + weight
+        return max(sizes, key=sizes.get) if sizes else 0.0
 
     def _classify(self, text: str, bbox: list[float], page_height: float) -> BlockType:
         y0, y1 = bbox[1], bbox[3]
+        if y0 > page_height * .88 and re.fullmatch(r'(?:Page\s+)?\d+', text.strip(), re.I):
+            return BlockType.PAGE_NUMBER
         # Captions can be at the top/bottom of a page; do not discard them as
         # running headers or footers merely because of their position.
         if CAPTION_RE.match(text.strip()):

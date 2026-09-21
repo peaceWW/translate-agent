@@ -273,6 +273,8 @@ def _find_same_column_merge(
 
 
 def _should_merge(block: LayoutBlock, cont: LayoutBlock, scrap: LayoutBlock | None) -> bool:
+    if cont.meta.get('paragraph_break_before') == 'indent':
+        return False
     if not _ends_incomplete(block.text) and not _ends_orphan_math(block.text):
         return False
     if _ends_orphan_math(block.text):

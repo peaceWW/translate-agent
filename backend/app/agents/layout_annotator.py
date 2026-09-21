@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Optional
 
 from app.models.schemas import BlockType, LayoutBlock, LLMConfig
@@ -16,6 +17,7 @@ from app.services.layout_strategy import (
     merge_chrome_runs,
     merge_soft_wrapped_paragraphs,
     merge_terms_column_pairs,
+    is_terms_heading,
     normalize_layout_role,
     normalize_strategy_id,
     promote_terms_section,
@@ -36,7 +38,9 @@ _SKIP_TYPES = {
 }
 
 ANNOTATOR_SYSTEM = """你是 PDF 学术/技术文档的版面策略标注器。
-根据每个文本区块的原文与 bbox，为其选择唯一的 layout_role 与 strategy_id。
+结合页图与每个文本区块的原文、bbox、原始字号、粗体和对齐，为其选择唯一的 layout_role 与 strategy_id。
+同一视觉层级的标题应保持一致；Terms/Glossary 本身是章节标题，不是术语条目或短标签。
+字体数值与坐标以 PDF 测量数据为准，不要从截图猜测或输出替代数值。
 只输出 JSON，不要 Markdown 围栏，不要解释。
 格式：
 {"annotations":[{"source_id":"...","layout_role":"...","strategy_id":"...","confidence":0.0}]}
@@ -101,6 +105,10 @@ def _block_payload(block: LayoutBlock) -> dict:
             round(block.bbox.y1, 1),
         ],
         "text_hint": (block.text or "")[:600],
+        "font_size": block.meta.get("source_font_size", block.meta.get("font_size_hint")),
+        "bold": bool(block.meta.get("bold")),
+        "align": block.meta.get("align"),
+        "page_size": [block.meta.get("page_width"), block.meta.get("page_height")],
         "line_count": len([ln for ln in (block.text or "").splitlines() if ln.strip()]),
     }
 
@@ -112,6 +120,8 @@ class LayoutAnnotator:
         self.llm = llm or LLMService()
 
     def annotate_page_heuristic(self, page_blocks: list[LayoutBlock]) -> int:
+        for block in page_blocks:
+            block.meta.setdefault("source_font_size", block.meta.get("font_size_hint") or 10)
         tag_page_chrome(page_blocks)
         merge_chrome_runs(page_blocks)
         n = 0
@@ -142,6 +152,8 @@ class LayoutAnnotator:
         *,
         config: LLMConfig | None = None,
         use_llm: bool = True,
+        image_path: Path | None = None,
+        only_uncertain: bool = False,
     ) -> dict:
         """Annotate one page. Returns stats dict."""
         # Measure and bind styles before the model sees the page, so a header
@@ -169,6 +181,12 @@ class LayoutAnnotator:
             and (b.type not in _SKIP_TYPES or b.meta.get("chrome"))
             and not b.meta.get("merge_into")
         ]
+        if only_uncertain:
+            uncertain = [b for b in candidates if not self._measured_style_is_clear(b)]
+            stats['heuristic'] = len(candidates) - len(uncertain)
+            candidates = uncertain
+            if not candidates:
+                return stats
         payload = [_block_payload(b) for b in candidates]
         prompt = ANNOTATOR_USER.format(
             page=page,
@@ -177,17 +195,21 @@ class LayoutAnnotator:
         base = config or self.llm.load_config()
         cfg = base.model_copy(update={"max_tokens": max(base.max_tokens, 4096)})
         try:
-            raw = await self.llm.chat(
-                prompt,
-                system_prompt=ANNOTATOR_SYSTEM,
-                temperature=0,
-                config=cfg,
-            )
+            if image_path is not None and base.has_vision_model():
+                cfg = base.effective_vision_config()
+                cfg = cfg.model_copy(update={"max_tokens": max(cfg.max_tokens, 4096)})
+                raw = await self.llm.chat_with_images(
+                    prompt, [image_path], system_prompt=ANNOTATOR_SYSTEM, config=cfg,
+                )
+            else:
+                raw = await self.llm.chat(
+                    prompt, system_prompt=ANNOTATOR_SYSTEM, temperature=0, config=cfg,
+                )
             mapping = _parse_annotations(raw)
         except Exception as exc:  # noqa: BLE001
             logger.warning("layout annotate page=%s failed: %s", page, exc)
             stats["failed"] = 1
-            stats["heuristic"] = len(candidates)
+            stats["heuristic"] += len(candidates)
             # Keep heuristic terms merge even when LLM fails.
             promote_terms_section(page_blocks)
             merge_terms_column_pairs(page_blocks)
@@ -203,7 +225,7 @@ class LayoutAnnotator:
             if (
                 block.meta.get("strategy_id") == "terms_rows"
                 and block.meta.get("layout_source") == "heuristic"
-                and (block.meta.get("terms_merged_from") or block.meta.get("terms"))
+                and block.meta.get("terms_merged_from")
             ):
                 stats["heuristic"] += 1
                 continue
@@ -215,9 +237,11 @@ class LayoutAnnotator:
                 conf = float(item.get("confidence", 0.75))
             except (TypeError, ValueError):
                 conf = 0.75
-            if not role and not sid:
+            if conf < 0.45 or (not role and not sid):
                 stats["heuristic"] += 1
                 continue
+            if is_terms_heading(block.text or ""):
+                role, sid = "section", "heading"
             apply_annotation(
                 block,
                 layout_role=role,
@@ -238,18 +262,39 @@ class LayoutAnnotator:
         bind_style_library(page_blocks)
         return stats
 
+    @staticmethod
+    def _measured_style_is_clear(block: LayoutBlock) -> bool:
+        """Skip model classification only for measured chrome or ordinary prose."""
+        if block.meta.get('chrome') in {'header', 'footer'}:
+            return bool(block.meta.get('source_font_size'))
+        return (
+            block.type == BlockType.PARAGRAPH
+            and block.meta.get('layout_role') == 'paragraph'
+            and block.meta.get('strategy_id') == 'body_flow'
+            and len(block.meta.get('line_rects') or []) >= 3
+            and bool(block.meta.get('source_font_size'))
+            and not block.meta.get('inline_math')
+            and not block.meta.get('inline_icons')
+            and not block.meta.get('inline_styles')
+            and not block.meta.get('bold')
+            and block.meta.get('align', 'left') in {'left', 'justify'}
+            and not any(token in block.text for token in ('[ICON', '[MATH', 'Action ', '•', '\t'))
+        )
+
     async def annotate_document(
         self,
         blocks: list[LayoutBlock],
         *,
         config: LLMConfig | None = None,
         use_llm: bool = True,
+        page_images: dict[int, Path] | None = None,
     ) -> dict:
         pages = sorted({b.page for b in blocks})
         aggregate = {"pages": 0, "candidates": 0, "llm": 0, "heuristic": 0, "failed": 0}
         for page in pages:
             page_blocks = [b for b in blocks if b.page == page]
-            stats = await self.annotate_page(page_blocks, config=config, use_llm=use_llm)
+            stats = await self.annotate_page(page_blocks, config=config, use_llm=use_llm,
+                                             image_path=(page_images or {}).get(page))
             aggregate["pages"] += 1
             for key in ("candidates", "llm", "heuristic", "failed"):
                 aggregate[key] += stats.get(key, 0)

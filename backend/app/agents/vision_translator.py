@@ -8,6 +8,7 @@ from typing import Optional
 
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
+from app.services.translation_validation import translation_issue, validate_page
 from app.services.protection import (
     extract_protected_tokens,
     missing_figure_table_refs,
@@ -27,8 +28,9 @@ VISION_SYSTEM = """你是严谨的学术论文视觉翻译器。你会看到整�
 4. text_hint 仅供参考，可能因 PDF 提取丢失上下标；发现冲突时以截图为准。
 5. 中文译文紧凑专业，视觉长度接近原段落，勿展开解释。
 6. 专业缩写（ADC、PLL、CMOS、AB、RCM、QoR 等）保留英文；若区块是术语表（layout_role=terms / strategy=terms_rows），缩写键保留英文，释义必须译成中文，禁止整行英文定义原样输出。页眉/页脚（chrome=header/footer）整句翻译，不要当成术语表拆开。
-7. 若原文/截图中同一区块含多个自然段（段间空行），译文用空行（\\n\\n）分隔对应段落，勿并成一段。
-8. text_hint 中的 [[ICON:n]] 是行内小图标占位，必须原样保留在对应括号内（截图里图标所在位置），不要删掉、不要译成文字。
+7. 每个自然段独立翻译，首行缩进也是分段依据，不仅是空行。相邻 source_id 即使属于同一栏也不得合并。同一区块仍含多个自然段时，译文用空行（\\n\\n）分隔对应段落。
+8. 输入中的数字图标标记（例如 [[ICON:0]]）必须原样保留且只出现一次；只能使用输入已有编号，禁止输出字面 [[ICON:n]] 或自行新增标记。
+9. 普通句子、操作说明、页眉页脚的描述文字必须翻译为目标语言，不能原样复制英文；命令、路径、专名与缩写按规则保留。
 """
 
 VISION_USER = """源语言：{source_lang}；目标语言：{target_lang}
@@ -169,7 +171,7 @@ class VisionTranslationAgent:
                 ))
 
         if not translateable:
-            return results
+            return validate_page(page_blocks, results, target_lang)
 
         page = translateable[0].page
         payload = [self._block_payload(b) for b in translateable]
@@ -205,7 +207,7 @@ class VisionTranslationAgent:
                     protected_hits=extract_protected_tokens(block.text),
                     qa={"vision": False, "error": str(exc)},
                 ))
-            return results
+            return validate_page(page_blocks, results, target_lang)
 
         for block in translateable:
             translated = mapping.get(block.source_id, "").strip()
@@ -221,7 +223,7 @@ class VisionTranslationAgent:
                     qa={"vision": False, "error": "missing_source_id"},
                 ))
                 continue
-            err = _soft_validate(block.text, translated)
+            err = translation_issue(block.text, translated, target_lang) or _soft_validate(block.text, translated)
             if err:
                 results.append(TranslatedBlock(
                     source_id=block.source_id,
@@ -231,7 +233,7 @@ class VisionTranslationAgent:
                     translated_text=f"[翻译失败: {err}]",
                     translate=True,
                     protected_hits=extract_protected_tokens(block.text),
-                    qa={"vision": False, "error": err},
+                    qa={"vision": False, "error": err, "translation_status": "unchanged_suspected" if "疑似漏译" in err else "failed", "translation_reason": err},
                 ))
                 continue
             results.append(TranslatedBlock(
@@ -248,4 +250,4 @@ class VisionTranslationAgent:
         # Preserve original page block order for composer.
         order = {b.source_id: i for i, b in enumerate(page_blocks)}
         results.sort(key=lambda tb: order.get(tb.source_id, 10_000))
-        return results
+        return validate_page(page_blocks, results, target_lang)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Optional, Literal
 from functools import lru_cache
+import re
 import fitz
 
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, Query
@@ -50,17 +51,30 @@ async def delete_document(doc_id: str):
     return {"ok": True, "doc_id": doc_id}
 
 
+@router.get("/{doc_id}/progress")
+async def get_progress(doc_id: str):
+    meta = document_agent.get_meta(doc_id)
+    if not meta:
+        raise HTTPException(404, "文档不存在")
+    path = document_agent._doc_dir(doc_id) / 'result.json'
+    revision = str(path.stat().st_mtime_ns) if path.exists() else '0'
+    return {"meta": meta, "revision": f"{meta.translation_run_id}:{meta.status}:{revision}"}
+
+
 @router.post("/{doc_id}/translate")
 async def translate_document(doc_id: str, req: TranslateRequest, background_tasks: BackgroundTasks):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
 
-    if meta.status in {"queued", "parsing", "translating", "qa", "composing"}:
+    if meta.status in {"queued", "parsing", "annotating", "translating", "qa", "composing"}:
         raise HTTPException(409, "该文档正在翻译，请等待完成")
     config = document_agent.llm.load_config().model_copy(deep=True)
 
-    run_id = document_agent.begin_translation(doc_id, req, config)
+    try:
+        run_id = document_agent.begin_translation(doc_id, req, config)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     async def _run() -> None:
         try:
@@ -107,7 +121,10 @@ async def download_translated(doc_id: str):
     path = document_agent.output_pdf_path(doc_id)
     if not path.exists():
         raise HTTPException(404, "译文 PDF 尚未生成")
-    return FileResponse(path, media_type="application/pdf", filename="translated.pdf")
+    original = re.split(r'[/\\]', meta.filename)[-1]
+    stem = re.sub(r'\.pdf$', '', original, flags=re.IGNORECASE)
+    stem = re.sub(r'[\x00-\x1f\x7f]', '', stem).strip() or 'document'
+    return FileResponse(path, media_type="application/pdf", filename=f"{stem}_chinese.pdf")
 
 
 class RetranslateBody(BaseModel):

@@ -1,0 +1,404 @@
+{
+  "version": 22,
+  "status": "passed",
+  "translated_blocks": 15,
+  "retained_blocks": [],
+  "details": [],
+  "page_count": 1,
+  "protected_regions_checked": 1,
+  "pixel_warnings": [],
+  "style_warnings": [],
+  "layout_decisions": [
+    {
+      "page": 1,
+      "source_id": "b_1_1_68b480",
+      "block_type": "title",
+      "element": "heading",
+      "text_preview": "Virtuoso APR- Chip Assembly Routing for Mature Nodes: RAK",
+      "strategy": "标题/小节左对齐流式回填",
+      "strategy_id": "heading",
+      "layout_source": "heuristic",
+      "align": "center",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.05,
+      "bbox": [
+        118.39652252197266,
+        36.97536849975586,
+        496.93949127197266,
+        51.97536849975586
+      ],
+      "bbox_adjust": "widen 359→379pt",
+      "compress_tried": [
+        "scale=1.00/lh=1.05:成功"
+      ],
+      "result": "压缩适配 font×1.00 lh=1.05"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_5_aca5a0",
+      "block_type": "section",
+      "element": "heading",
+      "text_preview": "目的",
+      "strategy": "标题/小节左对齐流式回填",
+      "strategy_id": "heading",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 18.0,
+      "font_size_used": 18.0,
+      "font_scale": 1.0,
+      "line_height": 1.05,
+      "bbox": [
+        72.0,
+        85.43305206298828,
+        149.0240020751953,
+        106.43305206298828
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.05:成功"
+      ],
+      "result": "压缩适配 font×1.00 lh=1.05"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_6_8e940d",
+      "block_type": "paragraph",
+      "element": "paragraph",
+      "text_preview": "本文档旨在帮助您熟悉 Virtuoso 中针对成熟工艺节点的新芯片组装布线解决方案。本文档讨论的主题是针对顶层布线的具体逐步流程说明。与 ICADVM20.1…",
+      "strategy": "正文压缩适配(字号/行距)",
+      "strategy_id": "body_flow",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        112.1413803100586,
+        540.9639282226562,
+        177.3430938720703
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_7_3e586e",
+      "block_type": "section",
+      "element": "heading",
+      "text_preview": "受众",
+      "strategy": "标题/小节左对齐流式回填",
+      "strategy_id": "heading",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 18.0,
+      "font_size_used": 18.0,
+      "font_scale": 1.0,
+      "line_height": 1.05,
+      "bbox": [
+        72.0,
+        177.3430938720703,
+        158.0240020751953,
+        198.3430938720703
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.05:成功"
+      ],
+      "result": "压缩适配 font×1.00 lh=1.05"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_8_371d18",
+      "block_type": "paragraph",
+      "element": "paragraph",
+      "text_preview": "本文档面向熟悉其设计中成熟节点布线流程的电路和版图设计师，以及支持此类解决方案的 CAD 团队。",
+      "strategy": "正文压缩适配(字号/行距)",
+      "strategy_id": "body_flow",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        204.03134155273438,
+        535.391845703125,
+        241.63307189941406
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_9_de9a8b",
+      "block_type": "section",
+      "element": "heading",
+      "text_preview": "术语",
+      "strategy": "标题/小节左对齐流式回填",
+      "strategy_id": "heading",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 18.0,
+      "font_size_used": 18.0,
+      "font_scale": 1.0,
+      "line_height": 1.05,
+      "bbox": [
+        72.0,
+        241.63307189941406,
+        136.0240020751953,
+        262.633056640625
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.05:成功"
+      ],
+      "result": "压缩适配 font×1.00 lh=1.05"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p1_1394f9",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "AB 标注浏览器",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        268.3313293457031,
+        539.6719970703125,
+        294.96136474609375
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p3_b37f66",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "RMB 右键鼠标按钮（用于调用所选对象的上下文敏感菜单）",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        295.96136474609375,
+        539.6719970703125,
+        336.3613586425781
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p4_37a190",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "RA 布线助手",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        337.3613586425781,
+        539.6719970703125,
+        363.96136474609375
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p6_61406a",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "RCM 布线约束管理器",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        364.96136474609375,
+        539.6719970703125,
+        391.5613708496094
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p7_21c7b6",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "RCC 布线检查约束",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        392.5613708496094,
+        539.6719970703125,
+        419.1613464355469
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p8_d1d7b1",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "WW 反向布线",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        420.1613464355469,
+        539.6719970703125,
+        446.7613525390625
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_10p9_ed923e",
+      "block_type": "paragraph",
+      "element": "terms",
+      "text_preview": "QoR 结果质量",
+      "strategy": "术语表逐条换行(缩写|释义)",
+      "strategy_id": "terms_rows",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 12.0,
+      "font_size_used": 12.0,
+      "font_scale": 1.0,
+      "line_height": 1.15,
+      "bbox": [
+        72.0,
+        447.7613525390625,
+        539.6719970703125,
+        479.7613525390625
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.15:成功"
+      ],
+      "result": "采用"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_2_676318",
+      "block_type": "paragraph",
+      "element": "heading",
+      "text_preview": "更多信息请访问 Cadence 学习和支持门户 - https://support.cadence.com",
+      "strategy": "标题/小节左对齐流式回填",
+      "strategy_id": "heading",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 8.0,
+      "font_size_used": 8.0,
+      "font_scale": 1.0,
+      "line_height": 1.05,
+      "bbox": [
+        72.0,
+        713.0408935546875,
+        368.29400634765625,
+        724.0408935546875
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.05:成功"
+      ],
+      "result": "压缩适配 font×1.00 lh=1.05"
+    },
+    {
+      "page": 1,
+      "source_id": "b_1_3p1_ea375a",
+      "block_type": "paragraph",
+      "element": "heading",
+      "text_preview": "© 2023 Cadence Design Systems, Inc. 保留全球所有权利。严禁分发。",
+      "strategy": "标题/小节左对齐流式回填",
+      "strategy_id": "heading",
+      "layout_source": "heuristic",
+      "align": "left",
+      "font_size_src": 8.0,
+      "font_size_used": 8.0,
+      "font_scale": 1.0,
+      "line_height": 1.05,
+      "bbox": [
+        72.0,
+        722.6730346679688,
+        403.82000732421875,
+        737.6730346679688
+      ],
+      "bbox_adjust": "none",
+      "compress_tried": [
+        "scale=1.00/lh=1.05:成功"
+      ],
+      "result": "压缩适配 font×1.00 lh=1.05"
+    }
+  ],
+  "absorbed_blocks": 2
+}

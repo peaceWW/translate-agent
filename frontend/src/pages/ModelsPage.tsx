@@ -12,6 +12,7 @@ const defaultConfig: LLMConfig = {
   translation_model: '',
   translation_base_url: '',
   translation_api_key: '',
+  body_font: 'yahei',
   vision_model: '',
   vision_base_url: '',
   vision_api_key: '',
@@ -271,6 +272,14 @@ export default function ModelsPage() {
           </div>
         </div>
 
+        <label>
+          正文与目录字体
+          <select value={config.body_font ?? 'yahei'} onChange={(e) => setConfig({ ...config, body_font: e.target.value as 'yahei' | 'simsun' })}>
+            <option value="yahei">微软雅黑</option>
+            <option value="simsun">宋体</option>
+          </select>
+          <small>标题保留粗体样式。保存后，新翻译或重新排版时生效。</small>
+        </label>
         <div className="header-actions">
           <button className="btn primary" disabled={busy} onClick={() => void save()}>
             保存配置

@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from pydantic import Field
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,6 +17,12 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
     llm_max_tokens: int = 4096
+    page_concurrency: int = Field(default=2, ge=1, le=3)
+    llm_concurrency: int = Field(default=3, ge=1, le=12)
+    llm_timeout_seconds: float = Field(default=120, gt=0)
+    llm_request_budget_seconds: float = Field(default=150, gt=0)
+    llm_max_retries: int = Field(default=1, ge=0, le=2)
+    layout_only_uncertain: bool = True
 
     system_prompt: str = (
         "你是一位专业的学术论文翻译助手。请准确翻译学术内容，"

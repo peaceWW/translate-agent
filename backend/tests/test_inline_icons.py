@@ -105,7 +105,7 @@ class InlineIconTests(unittest.TestCase):
                 TranslatedBlock(
                     source_id="p", page=1, type=BlockType.PARAGRAPH,
                     source_text=blocks[0].text,
-                    translated_text="请务必开启自动缩放（）并点击任意违规项。",
+                    translated_text="请务必开启自动缩放（[[ICON:0]]）并点击任意违规项。",
                     translate=True,
                 ),
             ]

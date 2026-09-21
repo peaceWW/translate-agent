@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from time import perf_counter
+from weakref import WeakKeyDictionary
+
 import base64
 import json
 import mimetypes
@@ -10,6 +15,8 @@ from openai import AsyncOpenAI
 
 from app.core.config import get_settings
 from app.models.schemas import LLMConfig
+
+logger = logging.getLogger(__name__)
 
 ImageInput = Union[bytes, str, Path]
 
@@ -28,6 +35,7 @@ class LLMService:
         self.settings = get_settings()
         # Persistent client pool keyed by (api_key, base_url) for HTTP connection
         # reuse (keep-alive).  Avoids a new TCP+TLS handshake per translation call.
+        self._limits = WeakKeyDictionary()
         self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
 
     def load_config(self) -> LLMConfig:
@@ -55,8 +63,30 @@ class LLMService:
         cfg = config or self.load_config()
         key = (cfg.api_key or "EMPTY", cfg.base_url)
         if key not in self._clients:
-            self._clients[key] = AsyncOpenAI(api_key=key[0], base_url=key[1])
+            self._clients[key] = AsyncOpenAI(api_key=key[0], base_url=key[1],
+                timeout=self.settings.llm_timeout_seconds, max_retries=self.settings.llm_max_retries)
         return self._clients[key]
+
+    async def _request(self, client, **kwargs):
+        loop = asyncio.get_running_loop()
+        if loop not in self._limits:
+            self._limits[loop] = asyncio.Semaphore(self.settings.llm_concurrency)
+        queued = perf_counter()
+        async with self._limits[loop]:
+            started = perf_counter()
+            outcome = "failed"
+            try:
+                # Includes SDK retries; a retry cannot restart the overall budget.
+                response = await asyncio.wait_for(client.chat.completions.create(**kwargs),
+                    timeout=self.settings.llm_request_budget_seconds)
+                outcome = "ok"
+                return response
+            except asyncio.TimeoutError as exc:
+                outcome = "timeout"
+                raise TimeoutError(f"模型请求超过 {self.settings.llm_request_budget_seconds:g} 秒（含重试），已停止等待") from exc
+            finally:
+                logger.info("model request model=%s queue_seconds=%.3f request_seconds=%.3f outcome=%s",
+                            kwargs.get('model'), started-queued, perf_counter()-started, outcome)
 
     def _build_messages(
         self, model: str, user_prompt: str, system_prompt: Optional[str], default_system: str,
@@ -123,7 +153,7 @@ class LLMService:
         cfg = config or self.load_config()
         client = self._client(cfg)
         messages = self._build_messages(cfg.model, user_prompt, system_prompt, cfg.system_prompt)
-        resp = await client.chat.completions.create(
+        resp = await self._request(client,
             model=cfg.model,
             temperature=0,
             max_tokens=cfg.max_tokens,
@@ -153,7 +183,7 @@ class LLMService:
         messages = self._build_vision_messages(
             cfg.model, user_prompt, images, system_prompt, cfg.system_prompt,
         )
-        resp = await client.chat.completions.create(
+        resp = await self._request(client,
             model=cfg.model,
             temperature=0,
             max_tokens=cfg.max_tokens,

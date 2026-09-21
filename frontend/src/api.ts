@@ -44,7 +44,7 @@ export type TranslateResult = {
   progress: number
   blocks: TranslatedBlock[]
   qa: QASummary
-  layout_report?: { version?: number; status?: string; translated_blocks?: number; protected_regions_checked?: number; retained_blocks?: {page: number; source_id: string; reason: string}[]; details?: string[] }
+  layout_report?: { version?: number; status?: string; translated_blocks?: number; protected_regions_checked?: number; retained_blocks?: {page: number; source_id: string; reason: string}[]; details?: string[]; coverage_counts?: Record<string, number>; block_outcomes?: {source_id: string; page: number; translation_status: string; layout_status: string; reason?: string; source_preview?: string}[] }
   output_pdf?: string
   message: string
 }
@@ -59,6 +59,7 @@ export type LLMConfig = {
   translation_model: string
   translation_base_url: string
   translation_api_key: string
+  body_font: 'yahei' | 'simsun'
   vision_model: string
   vision_base_url: string
   vision_api_key: string
@@ -91,7 +92,10 @@ export const api = {
   getDoc: (docId: string) =>
     request<{ meta: DocumentMeta; result: TranslateResult | null }>(`/api/documents/${docId}`),
 
-  translate: (docId: string, body?: { source_lang?: string; target_lang?: string }) =>
+  getProgress: (docId: string) =>
+    request<{ meta: DocumentMeta; revision: string }>(`/api/documents/${docId}/progress`),
+
+  translate: (docId: string, body?: { source_lang?: string; target_lang?: string; repair_only?: boolean }) =>
     request<DocumentMeta>(`/api/documents/${docId}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

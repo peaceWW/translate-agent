@@ -110,6 +110,9 @@ def keeps_line_breaks(text: str) -> bool:
     Soft-wrapped body prose usually has long lines or mid-paragraph periods; cover
     titles and ``Key: value`` stacks are short lines without early sentence breaks.
     """
+    from app.services.document_structure import field_rows
+    if field_rows(text or ''):
+        return True
     lines = [ln.strip() for ln in (text or '').splitlines() if ln.strip()]
     if len(lines) < 2 or len(lines) > 6:
         return False
@@ -203,17 +206,21 @@ def ensure_icon_markers(source: str, translated: str) -> str:
 
 
 def _splice_inline_icons(html: str, archive: fitz.Archive, icons: list[dict] | None):
-    if not icons or "[[ICON:" not in html:
+    if "[[ICON:" not in html:
         return html
+    if re.search(r'\[\[ICON:(?!\d+\]\])', html):
+        raise ValueError('图标占位符编号无效')
+    if not icons:
+        raise ValueError('图标占位符没有对应的图片资源')
 
     def repl(match: re.Match) -> str:
         idx = int(match.group(1))
         icon = next((item for item in icons if int(item.get("id", -1)) == idx), None)
         if not icon:
-            return ""
+            raise ValueError(f'缺少图标 {idx} 的元数据')
         path = icon.get("image_path") or ""
         if not path or not os.path.exists(path):
-            return ""
+            raise ValueError(f'图标 {idx} 的图片资源不存在')
         data = Path(path).read_bytes()
         name = f"inline-icon-{idx}.png"
         archive.add(data, name)
@@ -236,6 +243,7 @@ def translated_html(
     keep_breaks: bool | None = None,
     nowrap: bool | None = None,
     inline_icons: list[dict] | None = None,
+    inline_styles: list[dict] | None = None,
 ):
     """Escape prose; shape inline math locally (no model, network, or executable TeX).
 
@@ -282,7 +290,7 @@ def translated_html(
             html = [_nowrap_break_lines(joined)]
         elif nowrap and not keep_breaks:
             html = [f'<span style="white-space:nowrap">{"".join(html)}</span>']
-    html_out = _splice_inline_icons(''.join(html), archive, inline_icons)
+    html_out = _splice_inline_icons(apply_inline_styles(''.join(html), inline_styles), archive, inline_icons)
     return html_out, _ICON_MARK.sub('', visible_prose(''.join(prose))), archive
 
 
@@ -334,3 +342,21 @@ def _prose(text, *, keep_breaks: bool = False, nowrap: bool = False):
             text = f'<span style="white-space:nowrap">{text}</span>'
 
     return text
+
+
+def apply_inline_styles(markup: str, styles: list[dict] | None) -> str:
+    """Restore semantic emphasis without aligning English and Chinese by offsets."""
+    for style in styles or []:
+        text = str(style.get('text') or '').strip()
+        if not text or '<' in text or '>' in text:
+            continue
+        action = re.fullmatch(r'Action\s+(\d+)\s*:', text, re.I)
+        pattern = (r'(?:Action|操作|步骤)\s*' + action.group(1) + r'\s*[:：]' if action
+                   else r'(?<![A-Za-z0-9])' + re.escape(escape(text)) + r'(?![A-Za-z0-9])')
+        color = int(style.get('color', 0)) & 0xffffff
+        css = f"color:#{color:06x};font-weight:{'bold' if style.get('bold') else 'normal'}"
+        parts = re.split(r'(<[^>]+>)', markup)
+        for i in range(0, len(parts), 2):
+            parts[i] = re.sub(pattern, lambda m: f'<span style="{css}">{m.group()}</span>', parts[i])
+        markup = ''.join(parts)
+    return markup

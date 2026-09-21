@@ -6,6 +6,7 @@ from typing import Iterable
 
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
+from app.services.translation_validation import translation_issue
 from app.services.protection import (
     compare_scientific_symbols,
     extract_protected_tokens,
@@ -135,7 +136,7 @@ class PageRepairAgent:
                 continue
             source = merge_adjacent_script_tags(block.text)
             ok, _, _ = compare_scientific_symbols(source, text)
-            if not ok:
+            if not ok or translation_issue(source, text, target_lang):
                 continue
             repaired_map[sid] = text
 

@@ -72,11 +72,19 @@ def _materialize_face(src: Path, dest: Path) -> Path:
     return dest
 
 
-@lru_cache(maxsize=1)
-def resolve_cjk_font_files() -> tuple[Path, Path | None]:
+@lru_cache(maxsize=2)
+def resolve_cjk_font_files(profile: str = "yahei") -> tuple[Path, Path | None]:
     """Return (regular_ttf, bold_ttf_or_None) under the app font-cache."""
     cache = get_settings().data_dir / "font-cache" / "cjk"
     cache.mkdir(parents=True, exist_ok=True)
+    if profile not in {"yahei", "simsun"}:
+        raise ValueError("不支持的排版字体")
+    if profile == 'simsun':
+        src = _windows_font_dir() / 'simsun.ttc'
+        if not src.exists():
+            raise FileNotFoundError('未找到宋体 simsun.ttc')
+        # SimSun has no native bold face. Keep emphasis explicit and measurable.
+        return _materialize_face(src, cache / 'simsun-regular.ttf'), resolve_cjk_font_files('yahei')[1]
     regular_src = next((p for p in _candidate_regular() if p.exists()), None)
     if regular_src is None:
         raise FileNotFoundError(
@@ -95,9 +103,9 @@ def resolve_cjk_font_files() -> tuple[Path, Path | None]:
     return regular, bold
 
 
-def cjk_font_face_css() -> str:
+def cjk_font_face_css(profile: str = "yahei") -> str:
     """@font-face rules for regular (+ bold when available)."""
-    regular, bold = resolve_cjk_font_files()
+    regular, bold = resolve_cjk_font_files(profile)
     css = (
         f"@font-face{{font-family:{CJK_FONT_FAMILY};src:url({_REGULAR_NAME});"
         f"font-weight:normal;font-style:normal}}"
@@ -110,19 +118,25 @@ def cjk_font_face_css() -> str:
     return css
 
 
-def cjk_font_archive() -> fitz.Archive:
+@lru_cache(maxsize=4)
+def _font_bytes(path: Path) -> bytes:
+    # Immutable bytes are reusable; each PDF operation still gets its own archive.
+    return path.read_bytes()
+
+
+def cjk_font_archive(profile: str = "yahei") -> fitz.Archive:
     """Archive containing YaHei faces for insert_htmlbox."""
-    regular, bold = resolve_cjk_font_files()
+    regular, bold = resolve_cjk_font_files(profile)
     archive = fitz.Archive()
-    archive.add(regular.read_bytes(), _REGULAR_NAME)
+    archive.add(_font_bytes(regular), _REGULAR_NAME)
     if bold is not None and bold.exists():
-        archive.add(bold.read_bytes(), _BOLD_NAME)
+        archive.add(_font_bytes(bold), _BOLD_NAME)
     return archive
 
 
-def merge_archives(*archives: fitz.Archive | None) -> fitz.Archive:
+def merge_archives(*archives: fitz.Archive | None, profile: str = "yahei") -> fitz.Archive:
     """Combine CJK fonts with per-block formula SVG archives."""
-    merged = cjk_font_archive()
+    merged = cjk_font_archive(profile)
     seen = {_REGULAR_NAME, _BOLD_NAME}
     for archive in archives:
         if archive is None:
@@ -151,11 +165,11 @@ def merge_archives(*archives: fitz.Archive | None) -> fitz.Archive:
     return merged
 
 
-def base_text_css(font_size_pt: float, *, line_height: float, bold: bool, align: str) -> str:
+def base_text_css(font_size_pt: float, *, line_height: float, bold: bool, align: str, profile: str = "yahei") -> str:
     """Shared body CSS: always YaHei, never generic serif."""
     weight = "bold" if bold else "normal"
     return (
-        f"{cjk_font_face_css()}"
+        f"{cjk_font_face_css(profile)}"
         f"* {{margin:0;padding:0}} "
         f"body {{font-family:{CJK_FONT_FAMILY},sans-serif;font-size:{font_size_pt:.1f}pt;"
         f"line-height:{line_height:.2f};color:#000}} "
@@ -163,6 +177,18 @@ def base_text_css(font_size_pt: float, *, line_height: float, bold: bool, align:
         f"table {{width:100%;border-collapse:collapse}} "
         f"td {{padding:0}}"
     )
+
+
+@lru_cache(maxsize=4)
+def _measurement_font(bold: bool, profile: str = "yahei") -> fitz.Font:
+    regular, bold_path = resolve_cjk_font_files(profile)
+    return fitz.Font(fontfile=str(bold_path if bold and bold_path else regular))
+
+
+def measured_text_width(text: str, size: float, *, bold: bool = False, profile: str = "yahei") -> float:
+    """Measure the same font that Story uses, including its Latin glyphs."""
+    font = _measurement_font(bold, profile)
+    return max((font.text_length(line, fontsize=size) for line in text.splitlines()), default=0) + 4
 
 
 def optimize_pdf_fonts(doc: fitz.Document) -> None:

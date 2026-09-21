@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from app.models.schemas import QASummary, TranslatedBlock
+from app.services.translation_validation import translation_issue
 from app.services.protection import (
     compare_protected_tokens,
     compare_scientific_symbols,
@@ -21,7 +22,7 @@ class QAService:
     remain for missing paragraphs, Fig/Table refs, and critical quantities/citations.
     """
 
-    def check(self, blocks: list[TranslatedBlock]) -> QASummary:
+    def check(self, blocks: list[TranslatedBlock], target_lang: str = "zh") -> QASummary:
         details: list[str] = []
         numeric_ok = True
         unit_ok = True
@@ -43,6 +44,10 @@ class QAService:
             if b.translated_text.startswith("[MERGED_INTO:"):
                 continue
 
+            coverage_issue = translation_issue(b.source_text, b.translated_text, b.qa.get('target_lang', target_lang))
+            if coverage_issue:
+                missing_paragraphs += 1
+                details.append(f'{coverage_issue}: {b.source_id}')
             source = merge_adjacent_script_tags(b.source_text)
             target = merge_adjacent_script_tags(b.translated_text)
             ok, missing = compare_protected_tokens(source, target)

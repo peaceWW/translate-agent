@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 import fitz
 from fastapi import HTTPException
@@ -34,6 +34,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent._docs[self.doc_id] = DocumentMeta(doc_id=self.doc_id, filename='paper.pdf',
             page_count=3, created_at='2026-09-17T00:00:00Z')
         self.agent.parser = SimpleNamespace(parse=lambda *a, **kw: self.blocks)
+        self.agent.layout_annotator = SimpleNamespace(annotate_page=AsyncMock(return_value={}))
         self.entered_second = asyncio.Event()
         self.continue_second = asyncio.Event()
         self.fail_second = False
@@ -45,13 +46,24 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
                 if self.fail_second:
                     raise RuntimeError('model unavailable on page 2')
             return TranslatedBlock(source_id=block.source_id,page=block.page,type=block.type,
-                source_text=block.text,translated_text=f'Translated paragraph page {block.page}',translate=True)
+                source_text=block.text,translated_text=f'第 {block.page} 页的译文段落',translate=True)
         self.agent.translator = SimpleNamespace(translate_block=translate)
+        async def structured(blocks, **kwargs):
+            return [await translate(b) if b.translate else TranslatedBlock(
+                source_id=b.source_id, page=b.page, type=b.type, source_text=b.text,
+                translated_text=b.text, translate=False) for b in blocks]
+        self.agent.structured = SimpleNamespace(translate_page_units=structured)
 
     async def begin(self):
         task = asyncio.create_task(self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig()))
         try:
             await asyncio.wait_for(self.entered_second.wait(), 10)
+            async def published():
+                while self.agent.get_meta(self.doc_id).completed_pages != [1]:
+                    if task.done():
+                        await task
+                    await asyncio.sleep(.01)
+            await asyncio.wait_for(published(), 10)
         except BaseException:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -83,6 +95,19 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertEqual(meta.completed_pages, [1, 2, 3])
         self.assertTrue(meta.output_ready)
+        with patch.object(documents, 'document_agent', self.agent):
+            before = await documents.get_progress(self.doc_id)
+            self.assertNotIn('result', before)
+            self.assertEqual(before['meta'].completed_pages, [1, 2, 3])
+            response = await documents.download_translated(self.doc_id)
+            self.assertEqual(response.headers['content-disposition'], 'attachment; filename="paper_chinese.pdf"')
+            meta.filename = '论文.最终版.PDF'
+            response = await documents.download_translated(self.doc_id)
+            from urllib.parse import unquote
+            self.assertIn('论文.最终版_chinese.pdf', unquote(response.headers['content-disposition']))
+            meta.filename = r'C:\upload\paper.pdf'
+            response = await documents.download_translated(self.doc_id)
+            self.assertEqual(response.headers['content-disposition'], 'attachment; filename="paper_chinese.pdf"')
         # The blank/protected page is also published, without a model request.
         with fitz.open(self.agent.output_pdf_path(self.doc_id)) as complete:
             self.assertEqual(len(complete), 3)
@@ -130,6 +155,53 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages, [1])
         self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks], [1])
         self.assertFalse(self.agent.get_meta(self.doc_id).output_ready)
+
+    async def test_repair_only_reuses_valid_blocks_and_retries_unchanged(self):
+        self.continue_second.set()
+        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig())
+        result.blocks[1].translated_text = result.blocks[1].source_text
+        self.agent._save_result(result)
+        called = []
+        original = self.agent.structured.translate_page_units
+        async def track(blocks, **kwargs):
+            called.extend(b.source_id for b in blocks if b.translate)
+            return await original(blocks, **kwargs)
+        self.agent.structured.translate_page_units = track
+        repaired = await self.agent.run_translation(self.doc_id, TranslateRequest(repair_only=True), LLMConfig())
+        self.assertEqual(called, ['p2'])
+        self.assertEqual(len(repaired.blocks), 3)
+        self.assertEqual(repaired.blocks[1].qa['translation_status'], 'translated')
+        self.assertTrue((self.agent._doc_dir(self.doc_id) / 'runs' / repaired.translation_run_id / 'retry-source.json').exists())
+
+    async def test_unchanged_vision_output_enters_text_fallback(self):
+        self.continue_second.set()
+        async def echo(blocks, *args, **kwargs):
+            return [TranslatedBlock(source_id=b.source_id,page=b.page,type=b.type,
+                source_text=b.text,translated_text=b.text,translate=b.translate,qa={'vision': True}) for b in blocks]
+        self.agent.vision = SimpleNamespace(translate_page=echo)
+        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig(vision_model='mock-vision'))
+        self.assertEqual(result.layout_report['text_fallbacks'], 2)
+        self.assertTrue(all(b.qa['translation_status'] == 'translated' for b in result.blocks if b.translate))
+        self.assertEqual(len({b.source_id for b in result.blocks}), 3)
+
+    async def test_repeated_headers_use_validated_cache_with_new_ids(self):
+        self.settings.page_concurrency = 1
+        self.continue_second.set()
+        for b in self.blocks[:2]:
+            b.text = 'Routing Assistant User Guide'
+            b.meta['chrome'] = 'header'
+        calls = []
+        original = self.agent.structured.translate_page_units
+        async def track(blocks, **kwargs):
+            calls.extend(b.source_id for b in blocks if b.translate)
+            return await original(blocks, **kwargs)
+        self.agent.structured.translate_page_units = track
+        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig())
+        self.assertEqual(calls, ['p1'])
+        self.assertEqual(result.blocks[1].source_id, 'p2')
+        self.assertEqual(result.blocks[1].page, 2)
+        self.assertTrue(result.blocks[1].qa['cached_translation'])
+        self.assertEqual(result.blocks[0].translated_text, result.blocks[1].translated_text)
 
 
 if __name__ == '__main__':

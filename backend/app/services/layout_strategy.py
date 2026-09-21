@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 from html import escape
 import re
+from app.services.document_structure import field_rows
 
 from app.models.schemas import BBox, BlockType, LayoutBlock
 from app.services.math_layout import (
@@ -403,6 +404,8 @@ def merge_soft_wrapped_paragraphs(page_blocks: list[LayoutBlock]) -> int:
         for other in bodies[index + 1:]:
             if other.source_id in used or other.page != host.page:
                 continue
+            if other.meta.get('paragraph_break_before') == 'indent':
+                break
             gap = other.bbox.y0 - tail.bbox.y1
             overlap = min(other.bbox.x1, tail.bbox.x1) - max(other.bbox.x0, tail.bbox.x0)
             prev = (tail.text or "").rstrip()
@@ -473,7 +476,7 @@ def merge_soft_wrapped_paragraphs(page_blocks: list[LayoutBlock]) -> int:
 def looks_like_terms_text(text: str) -> bool:
     """Abbrev + definition (one line, two lines, or multi-entry glossary)."""
     raw = (text or "").strip()
-    if not raw or is_terms_heading(raw):
+    if not raw or is_terms_heading(raw) or '[[ICON:' in raw or re.match(r'^(?:Action|操作|步骤)\s*\d+\s*[:：]', raw, re.I):
         return False
     entries = parse_terms_entries(raw)
     if len(entries) >= 2:
@@ -499,6 +502,8 @@ def heuristic_strategy(
     source = (source_text or block.text or "").strip()
     if bool(block.meta.get("toc")) or is_toc_text(sample) or is_toc_text(source):
         return plan_from_strategy_id(StrategyId.TOC_TABLE.value)
+    if is_terms_heading(source):
+        return plan_from_strategy_id(StrategyId.HEADING.value)
     # Glossary pair BEFORE keep_breaks — "RCM\\nRouting Constraint Manager"
     # must not become cover-style nowrap stacks.
     if looks_like_terms_text(sample) or looks_like_terms_text(source):
@@ -536,6 +541,8 @@ def resolve_compose_plan(
     source_text: str | None = None,
 ) -> ComposePlan:
     """Use the bound style when present. Never re-classify from the translation."""
+    if field_rows(block.text):
+        return plan_from_strategy_id(StrategyId.KEEP_BREAKS.value)
     sid = normalize_strategy_id(block.meta.get("strategy_id"))
     source = str(block.meta.get("layout_source") or "")
     try:
@@ -579,6 +586,10 @@ def _style_family(block: LayoutBlock) -> str:
         return "header"
     if block.meta.get("chrome") == "footer" or block.type == BlockType.FOOTER:
         return "footer"
+    if field_rows(block.text):
+        return "cover"
+    if block.meta.get('inline_icons') or re.match(r'^(?:Action|操作|步骤)\s*\d+\s*[:：]', block.text.strip(), re.I):
+        return "body"
     sid = str(block.meta.get("strategy_id") or "")
     role = str(block.meta.get("layout_role") or "")
     if sid == StrategyId.TOC_TABLE.value or role == LayoutRole.TOC.value or block.meta.get("toc"):
@@ -609,84 +620,59 @@ def _median(values: list[float]) -> float:
 
 
 def bind_style_library(page_blocks: list[LayoutBlock]) -> list[dict]:
-    """Compile measured styles into a locked catalog and bind each block.
+    """Bind an idempotent style from immutable source measurements.
 
-    The translator and the composer both read ``meta['style']``. Compose must
-    not guess a new strategy from the translated string.
+    Semantic roles choose a renderer; they do not erase distinct source faces.
+    Only glossary column geometry is shared across rows.
     """
-    groups: dict[str, list[LayoutBlock]] = {}
-    for block in page_blocks:
-        if not block.translate or block.meta.get("merge_into") or not (block.text or "").strip():
-            continue
-        groups.setdefault(_style_family(block), []).append(block)
-
-    shared: dict[str, dict] = {}
-    for code, members in groups.items():
-        hints = [_hint_pt(b) for b in members]
-        font = _median(hints)
-        if code == "body":
-            font = max(7.0, font - _BODY_STYLE_DELTA_PT)
-        elif code == "terms":
-            font = min(font, 11.0)
-        elif code == "toc":
-            font = min(font, 11.0)
-        font = round(max(7.0, min(font, 28.0)), 1)
-        bold = any(bool(b.meta.get("bold")) for b in members) and code in {"heading", "header"}
-        aligns = [str(b.meta.get("align") or "") for b in members]
-        align = "left"
-        if code == "header" and "center" in aligns:
-            align = "center"
-        elif code == "body":
-            align = "justify"
-        elif code == "footer" and "center" in aligns:
-            align = "center"
-        key_width = None
-        if code == "terms":
-            widths = []
-            for block in members:
-                try:
-                    if block.meta.get("terms_key_width"):
-                        widths.append(float(block.meta["terms_key_width"]))
-                except (TypeError, ValueError):
-                    pass
-            key_width = round(max(widths), 1) if widths else 48.0
-        single_line = code in {"header", "footer", "label"}
-        shared[code] = {
+    active = [b for b in page_blocks if b.translate and not b.meta.get("merge_into")
+              and (b.text or "").strip()]
+    terms = [b for b in active if _style_family(b) == "terms"]
+    offsets = []
+    for block in terms:
+        # Original line rectangles retain the actual tab stop after row merging.
+        right = [float(r[0]) - block.bbox.x0 for r in block.meta.get("line_rects", [])
+                 if float(r[0]) > block.bbox.x0 + 16]
+        if right:
+            offsets.append(min(right))
+    key_width = _median(offsets) if offsets else 48.0
+    catalog = {}
+    for block in active:
+        if (block.meta.get("layout_source") == "llm"
+                and float(block.meta.get("layout_confidence") or 0) < _CONFIDENCE_FLOOR):
+            block.meta.pop("terms", None)
+            block.meta.pop("toc", None)
+            annotate_block_heuristic(block)
+        code = _style_family(block)
+        source_font = float(block.meta.setdefault("source_font_size", _hint_pt(block)))
+        font = round(max(7.0, min(source_font, 28.0)), 2)
+        align = str(block.meta.get("align") or "left")
+        if align not in {"left", "center", "right", "justify"}:
+            align = "left"
+        single_line = code in {"header", "footer", "label"} or (
+            code == "heading" and "\n" not in block.text
+            and block.bbox.y1 - block.bbox.y0 <= 32)
+        spec = {
             "code": code,
             "strategy_id": {
-                "header": StrategyId.HEADING.value,
-                "footer": StrategyId.HEADING.value,
-                "heading": StrategyId.HEADING.value,
-                "body": StrategyId.BODY_FLOW.value,
-                "terms": StrategyId.TERMS_ROWS.value,
-                "toc": StrategyId.TOC_TABLE.value,
-                "label": StrategyId.SHORT_NOWRAP.value,
-                "cover": StrategyId.KEEP_BREAKS.value,
+                "header": "heading", "footer": "heading", "heading": "heading",
+                "body": "body_flow", "terms": "terms_rows", "toc": "toc_table",
+                "label": "short_nowrap", "cover": "keep_breaks",
             }[code],
-            "font_size": font,
-            "bold": bold,
-            "align": align,
-            "single_line": single_line,
-            "key_width": key_width,
-            "translate": _STYLE_TRANSLATE[code],
-            "locked": True,
+            "font_size": font, "bold": bool(block.meta.get("bold")),
+            "align": align, "single_line": single_line,
+            "key_width": round(key_width, 2) if code == "terms" else None,
+            "translate": _STYLE_TRANSLATE[code], "locked": True,
+            "font_profile": block.meta.get("body_font", "yahei") if code in {"body", "toc", "terms"} else "yahei",
+            "min_font_size": round(max(7.0, font * (0.85 if code in {"body", "toc", "terms"} else 0.70)), 2),
         }
-
-    for code, members in groups.items():
-        for block in members:
-            spec = dict(shared[code])
-            if (
-                code == "heading"
-                and "\n" not in (block.text or "")
-                and (block.bbox.y1 - block.bbox.y0) <= 28
-            ):
-                spec["single_line"] = True
-            block.meta["style_code"] = code
-            block.meta["style"] = spec
-            block.meta["font_size_hint"] = spec["font_size"]
-            block.meta["font_locked"] = True
-            block.meta["strategy_id"] = spec["strategy_id"]
-    return [shared[code] for code in sorted(shared)]
+        block.meta["style_code"] = code
+        block.meta["style"] = spec
+        block.meta["font_size_hint"] = source_font
+        block.meta["font_locked"] = True
+        block.meta["strategy_id"] = spec["strategy_id"]
+        catalog[(code, font, spec["bold"], align)] = spec
+    return list(catalog.values())
 
 
 def apply_annotation(
@@ -710,6 +696,9 @@ def apply_annotation(
             sid = StrategyId.SHORT_NOWRAP.value
         else:
             sid = StrategyId.TERMS_ROWS.value
+    block.meta.pop("terms", None)
+    block.meta.pop("toc", None)
+    block.meta.pop("style", None)
     block.meta["layout_role"] = role
     block.meta["strategy_id"] = sid
     block.meta["layout_confidence"] = max(0.0, min(1.0, float(confidence)))
@@ -1034,6 +1023,9 @@ def parse_terms_entries(text: str) -> list[tuple[str, str]]:
         flat_keys = [k for k in flat_keys if _is_abbrev_token(k)]
         if len(flat_keys) >= 2:
             pieces = _FLAT_ABBREV_SPLIT.split(raw)
+            if pieces[0].strip():
+                # Never discard a sentence prefix just because it contains acronyms.
+                return []
             rebuilt: list[str] = []
             i = 1
             while i < len(pieces):

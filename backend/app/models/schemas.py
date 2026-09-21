@@ -75,6 +75,7 @@ class DocumentMeta(BaseModel):
 class TranslateRequest(BaseModel):
     source_lang: str = "en"
     target_lang: str = "zh"
+    repair_only: bool = False
 
 
 class LLMConfig(BaseModel):
@@ -97,6 +98,7 @@ class LLMConfig(BaseModel):
     vision_model: str = ""               # e.g. "qwen-vl-max", "gpt-4o"
     vision_base_url: str = ""
     vision_api_key: str = ""
+    body_font: str = Field(default="yahei", pattern="^(yahei|simsun)$")
     vision_scale: float = 2.0            # page render DPI multiplier
 
     def effective_translation_config(self) -> "LLMConfig":
