@@ -2,14 +2,17 @@ import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, matchPath } from 'react-router-dom'
 import { api } from './api'
 import './App.css'
+import { useAccount } from './Auth'
 
 const navItems = [
   { to: '/translate', label: '翻译列表' },
   { to: '/history', label: '历史记录' },
+  { to: '/terms', label: '我的术语库' },
   { to: '/models', label: '模型配置' },
 ]
 
 export default function App() {
+  const {user,logout} = useAccount()
   const location = useLocation()
   const docId = matchPath('/translate/:docId', location.pathname)?.params.docId
   const [documentTab, setDocumentTab] = useState<{ to: string; label: string } | null>(null)
@@ -46,6 +49,7 @@ export default function App() {
             <span className="document-tab-label">文档详情 · {documentTab.label}</span>
           </NavLink>}
         </nav>
+        <span>{user.display_name}</span><button className="btn" onClick={logout}>退出登录</button>
       </header>
       <main className="main">
         <Outlet />

@@ -22,3 +22,7 @@ frontend/dist/
 
 # Local PDF diagnostics and test scratch files
 backend/tmp/
+
+# Jenkins build workspace
+.ci-venv/
+ci-output/

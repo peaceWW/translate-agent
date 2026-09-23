@@ -118,6 +118,10 @@ Translate-Agent/
 └── README.md
 ```
 
+## Jenkins 部署（Linux，无 Docker）
+
+仓库已提供 [Jenkinsfile](Jenkinsfile)，在 Jenkins 中选择 Pipeline from SCM，脚本路径保持 `Jenkinsfile` 即可加载构建、测试和部署流程。默认部署到当前执行节点 `sh-AI-WS121`，前端与 API 共用 `8080` 端口。节点依赖、权限及操作说明见 [Jenkins 部署文档](docs/Jenkins部署.md)。
+
 ## 快速开始
 
 ### 环境准备

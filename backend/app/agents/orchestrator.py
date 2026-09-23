@@ -127,23 +127,16 @@ class DocumentAgent:
         """Delete a document and all associated files (source, translation, assets)."""
         if doc_id not in self._docs:
             raise ValueError("文档不存在")
-        # Remove in-memory state first and persist immediately — this ensures
-        # the index is updated even if directory deletion fails (Windows file locks).
+        if self._docs[doc_id].status in {'queued','parsing','annotating','translating','qa','composing'}:
+            raise ValueError('运行中的任务不能删除')
+        import shutil
+        directory = self._doc_dir(doc_id)
+        if directory.exists():
+            shutil.rmtree(directory)  # Failure must be visible; never report false success.
         self._docs.pop(doc_id, None)
         self._results.pop(doc_id, None)
         self._layouts.pop(doc_id, None)
         self._save_index()
-        # Remove on-disk data (after index is saved, so a crash here won't
-        # cause the doc to reappear on restart — _load_index self-heals).
-        doc_dir = self._doc_dir(doc_id)
-        if doc_dir.exists():
-            import shutil
-            for _ in range(3):
-                try:
-                    shutil.rmtree(doc_dir)
-                    break
-                except Exception:  # noqa: BLE001
-                    pass  # Windows file lock — retry
 
     def get_result(self, doc_id: str) -> Optional[TranslateResult]:
         if doc_id in self._results:
@@ -197,6 +190,11 @@ class DocumentAgent:
 
     def begin_translation(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> str:
         meta = self._docs[doc_id]
+        pages = req.pages if req.pages is not None else list(range(1, meta.page_count+1))
+        if not pages or any(isinstance(p, bool) or p < 1 or p > meta.page_count for p in pages):
+            raise ValueError('请选择有效页码，范围为 1 到文档总页数')
+        meta.selected_pages = sorted(set(pages))
+        meta.protected_terms = list(config.protected_terms)
         previous = self.get_result(doc_id) if req.repair_only else None
         previous_layout = self.get_layout(doc_id) if previous else []
         if req.repair_only and (not previous or meta.target_lang != req.target_lang or meta.source_lang != req.source_lang):
@@ -266,11 +264,13 @@ class DocumentAgent:
         blocks = await asyncio.to_thread(self.parser.parse, pdf_path, asset_dir=self._doc_dir(doc_id) / "assets")
         for block in blocks:
             block.meta["body_font"] = config.body_font
+        from app.services.personal_terms import apply_terms
+        apply_terms(blocks, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
         self._layouts[doc_id] = blocks
         (self._doc_dir(doc_id) / "layout.json").write_text(
             json.dumps([b.model_dump() for b in blocks], ensure_ascii=False, indent=2), encoding="utf-8",
         )
-        if not any(b.translate and b.text.strip() for b in blocks):
+        if not any(b.text.strip() for b in blocks):
             raise ValueError("未识别到可翻译文本，暂不支持扫描版 PDF")
 
         meta.status = "annotating"
@@ -340,6 +340,8 @@ class DocumentAgent:
             aggregate = {}
             page_blocks = [b for b in blocks if b.page == page_number]
             image_path = render_dir / f"page-{page_number}.png"
+            if meta.selected_pages and page_number not in meta.selected_pages:
+                return page_blocks, [], {}, {}, dict(render=0, annotate=0, translate=0), 0, 0
             if use_vision:
                 await asyncio.to_thread(self.renderer.render_page, pdf_path, page_number,
                                         image_path, scale=scale)
@@ -349,6 +351,7 @@ class DocumentAgent:
                 image_path=image_path if use_vision else None,
                 only_uncertain=self.settings.layout_only_uncertain,
             )
+            apply_terms(page_blocks, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
             annotated = perf_counter()
             reusable = {}
             if retry_cache:
@@ -584,11 +587,14 @@ class DocumentAgent:
             raise ValueError("尚无可重排的译文")
         old = [b.model_copy(deep=True) for b in self.get_layout(doc_id)]
         fresh = self.parser.parse(self.source_pdf_path(doc_id), self._doc_dir(doc_id) / "assets")
-        font_profile = self.llm.load_config().body_font
+        font_profile = next((b.meta.get('body_font') for b in old if b.meta.get('body_font')), 'yahei')
+        from app.services.personal_terms import apply_terms
+        apply_terms(fresh, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
         for block in fresh:
             block.meta["body_font"] = font_profile
         for page in sorted({b.page for b in fresh}):
             self.layout_annotator.annotate_page_heuristic([b for b in fresh if b.page == page])
+        apply_terms(fresh, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
         rebound = rebind_cached_translations(fresh, old, result.blocks)
         rebound = validate_page(fresh, rebound, meta.target_lang)
         report = {}
@@ -614,7 +620,7 @@ class DocumentAgent:
         self._save_index()
         return result
 
-    async def chat(self, req: ChatRequest) -> ChatResponse:
+    async def chat(self, req: ChatRequest, config: LLMConfig | None = None) -> ChatResponse:
         result = self.get_result(req.doc_id)
         layout = self.get_layout(req.doc_id)
         context_parts: list[str] = []
@@ -636,7 +642,7 @@ class DocumentAgent:
             f"基于以下论文片段回答用户问题。若不确定请说明。\n\n"
             f"文档内容：\n{context}\n\n问题：{req.question}"
         )
-        answer = await self.llm.chat(prompt)
+        answer = await self.llm.chat(prompt, config=config)
         citations = [p.split("\n", 1)[0] for p in context_parts[:5]]
         return ChatResponse(answer=answer, citations=citations)
 
@@ -648,6 +654,7 @@ class DocumentAgent:
         source_lang: str = "en",
         target_lang: str = "zh",
         manual_text: Optional[str] = None,
+        config: LLMConfig | None = None,
     ) -> Optional[TranslatedBlock]:
         result = self.get_result(doc_id)
         layout = self.get_layout(doc_id)
@@ -671,6 +678,7 @@ class DocumentAgent:
                 block,
                 source_lang=source_lang,
                 target_lang=target_lang,
+                config=config,
             )
 
         tb = validate_result(block, tb, target_lang)

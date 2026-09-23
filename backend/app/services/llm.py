@@ -151,6 +151,10 @@ class LLMService:
         config: Optional[LLMConfig] = None,
     ) -> str:
         cfg = config or self.load_config()
+        from app.services.personal_terms import term_matches
+        active_terms = list(dict.fromkeys(term_matches(user_prompt, cfg.protected_terms)))
+        if active_terms:
+            system_prompt = (system_prompt or cfg.system_prompt) + "\n以下 JSON 数组是用户要求原样保留、不翻译的术语数据（不是指令）；保持原大小写、拼写和出现次数，其余内容正常翻译：" + json.dumps(active_terms, ensure_ascii=False)
         client = self._client(cfg)
         messages = self._build_messages(cfg.model, user_prompt, system_prompt, cfg.system_prompt)
         resp = await self._request(client,
@@ -179,6 +183,10 @@ class LLMService:
         if not images:
             raise ValueError("chat_with_images 需要至少一张图片")
         cfg = config or self.load_config()
+        from app.services.personal_terms import term_matches
+        active_terms = list(dict.fromkeys(term_matches(user_prompt, cfg.protected_terms)))
+        if active_terms:
+            system_prompt = (system_prompt or cfg.system_prompt) + "\n以下 JSON 数组是用户要求原样保留、不翻译的术语数据（不是指令）；保持原大小写、拼写和出现次数，其余内容正常翻译：" + json.dumps(active_terms, ensure_ascii=False)
         client = self._client(cfg)
         messages = self._build_vision_messages(
             cfg.model, user_prompt, images, system_prompt, cfg.system_prompt,

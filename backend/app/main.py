@@ -16,13 +16,25 @@ app = FastAPI(
     version="0.1.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Same-origin session cookies protect previews/downloads as well as JSON APIs.
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from urllib.parse import urlsplit
+from app.api.accounts import router as auth_router, glossary
+
+@app.middleware('http')
+async def privacy_headers(request: Request, call_next):
+    if request.url.path.startswith('/api/') and request.method not in {'GET','HEAD','OPTIONS'}:
+        origin = request.headers.get('origin')
+        if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and urlsplit(origin).netloc != request.headers.get('host')):
+            return JSONResponse({'detail':'不允许跨站请求'}, status_code=403)
+    response = await call_next(request)
+    if request.url.path.startswith('/api/'):
+        response.headers['Cache-Control'] = 'no-store, private'
+    return response
+
+app.include_router(auth_router)
+app.include_router(glossary)
 
 app.include_router(documents.router)
 app.include_router(llm.router)

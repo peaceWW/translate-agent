@@ -75,6 +75,15 @@ def _materialize_face(src: Path, dest: Path) -> Path:
 @lru_cache(maxsize=2)
 def resolve_cjk_font_files(profile: str = "yahei") -> tuple[Path, Path | None]:
     """Return (regular_ttf, bold_ttf_or_None) under the app font-cache."""
+    # Deployment can supply portable font files without Windows Fonts.
+    prefix = 'CJK_SERIF' if profile == 'simsun' else 'CJK_SANS'
+    configured = os.environ.get(prefix + '_REGULAR')
+    if configured:
+        regular = Path(configured)
+        bold = Path(os.environ.get(prefix + '_BOLD', configured))
+        if not regular.is_file() or not bold.is_file():
+            raise FileNotFoundError(f'{prefix} font files are missing')
+        return regular, bold
     cache = get_settings().data_dir / "font-cache" / "cjk"
     cache.mkdir(parents=True, exist_ok=True)
     if profile not in {"yahei", "simsun"}:
