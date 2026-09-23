@@ -6,7 +6,9 @@
 
 `SYSTEMD_PREINSTALLED=true` 表示 `academic-translate.service` 已由管理员预装并启用开机启动，固定监听 9010。Jenkins 仅有重启、停止本项目服务的 sudo 权限，不需要安装服务文件或通用 sudo 权限。部署仍会构建新版本、切换 current、健康检查并在失败时回退。修改端口需要同时更新管理员维护的服务配置。
 
-当前部署目录为 `/data/jenkins/academic-translate`。首次构建成功后访问 `http://192.168.21.121:9010`。
+代码仓库：[内网 GitLab](http://192.168.21.121:8929/root/AcademicTranslate-Agent)。流水线：[Jenkins](http://192.168.21.121:8090/job/AcademicTranslate-Agent/)。Jenkins 使用仅限本项目的 read_repository 部署令牌（到期日 2027-09-23），不存储 GitLab 管理员密码。
+
+当前部署目录为 `/data/jenkins/academic-translate`。应用入口为 `http://192.168.21.121:9010`。
 
 ## 导入步骤
 
@@ -33,7 +35,8 @@
 - Node.js 20.19+（20.x）或 22.12+、npm、Git、curl、tar、flock。
 - Noto Sans CJK 和 Noto Serif CJK 的 Regular、Bold 字体。
 - 能访问 Git、Python/npm 包源及模型接口；端口 9010 可用并允许内网访问。
-- Jenkins 执行账户已有非交互 sudo 权限，用于 install 服务文件及 systemctl。由管理员按公司政策授权，只对可信仓库和分支开放发布权限。脚本使用 sudo -n，不能输入密码或自行获得权限。
+- 当前预安装模式：管理员安装 `deploy/academic-translate.service` 和 `deploy/academic-translate.sudoers`，确认路径与机器环境一致，使用 visudo 校验，再启用服务。Jenkins 只需本服务的 restart/stop 权限。
+- 仅在 `SYSTEMD_PREINSTALLED=false` 的通用模式下，部署脚本才需要额外的服务文件安装及 systemctl 管理权限。
 
 脚本不会修改软件源、系统 Python 或防火墙，也不会静默安装系统软件。缺少前提时会停止并报错。因此仅导入 Jenkinsfile 不能替代执行节点的环境准备。
 
@@ -86,4 +89,4 @@ sudo systemctl stop academic-translate
 
 检查 Jenkins 测试通过、字体预检通过、首页/API 可访问；上传样本并验证中文排版、下载、重启后的历史记录。真实 PDF 样本不在仓库时，对应测试会跳过。
 
-当前未在目标 Linux 工作站或 Jenkins 实机执行。应用没有用户认证，仅适用于可信内网；不要公开模型配置接口到互联网。
+应用没有用户认证，仅适用于可信内网；不要公开模型配置接口到互联网。

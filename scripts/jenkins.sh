@@ -14,9 +14,9 @@ SERVICE=academic-translate
 log() { printf '[%s] %s\n' "$(date -Is)" "$*"; }
 install_dependencies() {
     if command -v uv >/dev/null 2>&1; then
-        uv pip install --python "$1" -r backend/requirements.txt
+        uv pip install --python "$1" -r "${2:-backend/requirements.txt}"
     else
-        "$1" -m pip install -r backend/requirements.txt
+        "$1" -m pip install -r "${2:-backend/requirements.txt}"
     fi
 }
 configure_fonts() {
@@ -74,7 +74,7 @@ deploy() {
     mkdir "$release"
     tar -xzf ci-output/academic-translate.tar.gz -C "$release"
     "$PYTHON_BIN" -m venv "$release/.venv"
-    install_dependencies "$release/.venv/bin/python"
+    install_dependencies "$release/.venv/bin/python" "$release/backend/requirements.txt"
     envfile="$APP_HOME/shared/backend.env"
     if [[ ! -f "$envfile" ]]; then
         printf '# Optional model and runtime settings; configure model credentials in the web UI.\n' > "$envfile"

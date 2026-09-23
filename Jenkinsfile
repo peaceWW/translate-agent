@@ -3,6 +3,8 @@ pipeline {
     environment {
         PATH = "/opt/academic-translate-tools/bin:/opt/nodejs/bin:${env.PATH}"
         SYSTEMD_PREINSTALLED = 'true'
+        UV_DEFAULT_INDEX = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+        UV_HTTP_TIMEOUT = '60'
     }
     options {
         disableConcurrentBuilds()
