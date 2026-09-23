@@ -49,7 +49,7 @@ export default function App() {
             <span className="document-tab-label">文档详情 · {documentTab.label}</span>
           </NavLink>}
         </nav>
-        <span>{user.display_name}</span><button className="btn" onClick={logout}>退出登录</button>
+        <div className="account-menu"><span className="account-avatar" aria-hidden="true">{(user.display_name || user.username).slice(0,1)}</span><span className="account-name" title={user.display_name}>{user.display_name}</span><button className="btn ghost" onClick={logout}>退出登录</button></div>
       </header>
       <main className="main">
         <Outlet />
