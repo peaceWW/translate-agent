@@ -448,6 +448,20 @@ class PDFComposerService:
     """
 
     @serialized_pdf
+    def copy_page(self, source_pdf: Path, output_pdf: Path, page_number: int) -> Path:
+        """Copy an existing page without reflow, redaction or model work."""
+        output_pdf.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output_pdf.with_suffix('.copying.pdf')
+        try:
+            with fitz.open(source_pdf) as source, fitz.open() as target:
+                target.insert_pdf(source, from_page=page_number - 1, to_page=page_number - 1)
+                target.save(temporary)
+            temporary.replace(output_pdf)
+            return output_pdf
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @serialized_pdf
     def compose_page(self, source_pdf: Path, output_pdf: Path, page_number: int,
                      layout_blocks: list[LayoutBlock], translated: list[TranslatedBlock],
                      *, report: dict) -> Path:

@@ -5,6 +5,7 @@ export type DocumentMeta = {
   output_ready?: boolean
   translation_run_id?: string | null
   completed_pages?: number[]
+  translated_pages?: number[]
   current_page?: number | null
   doc_id: string
   filename: string

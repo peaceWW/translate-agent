@@ -223,9 +223,11 @@ def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"
             raise HTTPException(409, "翻译任务已更新，请刷新页面")
         if meta.status == "completed" and meta.output_ready:
             path = document_agent.output_pdf_path(doc_id)
-        elif meta.translation_run_id and page_number in meta.completed_pages:
+        elif meta.translation_run_id and page_number in meta.translated_pages:
             path = document_agent.page_pdf_path(doc_id, page_number)
             render_number = 1
+        elif page_number not in (meta.selected_pages or []) or meta.status not in {'queued', 'parsing', 'annotating', 'translating', 'qa', 'composing'}:
+            path = document_agent.source_pdf_path(doc_id)
         else:
             raise HTTPException(404, "该页译文尚未生成")
     if not path.exists():

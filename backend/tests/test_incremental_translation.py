@@ -33,7 +33,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
             doc.save(self.agent.source_pdf_path(self.doc_id))
         self.agent._docs[self.doc_id] = DocumentMeta(doc_id=self.doc_id, filename='paper.pdf',
             page_count=3, created_at='2026-09-17T00:00:00Z')
-        self.agent.parser = SimpleNamespace(parse=lambda *a, **kw: self.blocks)
+        self.agent.parser = SimpleNamespace(parse=lambda *a, **kw: [b.model_copy(deep=True) for b in self.blocks])
         self.agent.layout_annotator = SimpleNamespace(annotate_page=AsyncMock(return_value={}))
         self.entered_second = asyncio.Event()
         self.continue_second = asyncio.Event()
@@ -133,13 +133,12 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent.begin_translation(self.doc_id, TranslateRequest(), LLMConfig())
         self.assertNotEqual(meta.translation_run_id, old_run)
         self.assertEqual(meta.completed_pages, [])
-        self.assertEqual(self.agent.get_result(self.doc_id).blocks, [])
+        self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks], [1])
         with patch.object(documents, 'document_agent', self.agent):
             with self.assertRaises(HTTPException) as changed:
                 documents.preview_page(self.doc_id, 1, 'target', 1.0, old_run)
             self.assertEqual(changed.exception.status_code, 409)
-            with self.assertRaises(HTTPException):
-                documents.preview_page(self.doc_id, 1, 'target', 1.0, meta.translation_run_id)
+            self.assertEqual(documents.preview_page(self.doc_id, 1, 'target', 1.0, meta.translation_run_id).status_code, 200)
 
     async def test_layout_failure_does_not_publish_that_page(self):
         original = self.agent.composer.compose_page
@@ -217,6 +216,71 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(target),3)
             for page in (1,2):
                 self.assertEqual(source[page].get_pixmap().samples,target[page].get_pixmap().samples)
+
+    async def test_incremental_selection_retains_pages_and_retries_only_selection(self):
+        self.continue_second.set()
+        calls=[]
+        original=self.agent.structured.translate_page_units
+        async def track(blocks, **kwargs):
+            calls.extend(b.page for b in blocks if b.translate)
+            return await original(blocks, **kwargs)
+        self.agent.structured.translate_page_units=track
+        await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig())
+        meta=self.agent.get_meta(self.doc_id)
+        self.assertEqual(meta.completed_pages,[1])
+        self.assertEqual(meta.translated_pages,[1])
+        with fitz.open(self.agent.output_pdf_path(self.doc_id)) as doc:
+            original_translation=doc[0].get_pixmap().samples
+        run=self.agent.begin_translation(self.doc_id,TranslateRequest(pages=[2]),LLMConfig())
+        self.assertEqual(meta.completed_pages,[])
+        self.assertEqual(meta.translated_pages,[1])
+        with patch.object(documents,'document_agent',self.agent):
+            self.assertEqual(documents.preview_page(self.doc_id,1,'target',1.0,run).status_code,200)
+            source=documents.preview_page(self.doc_id,3,'source',1.0)
+            target=documents.preview_page(self.doc_id,3,'target',1.0,run)
+            self.assertEqual(source.body,target.body)
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[2]),LLMConfig(),run_id=run)
+        self.assertEqual(calls,[1,2])
+        self.assertEqual(meta.completed_pages,[2])
+        self.assertEqual(meta.translated_pages,[1,2])
+        self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks],[1,2])
+        with fitz.open(self.agent.output_pdf_path(self.doc_id)) as doc:
+            self.assertEqual(original_translation,doc[0].get_pixmap().samples)
+            second_translation=doc[1].get_pixmap().samples
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig())
+        self.assertEqual(calls,[1,2,1])
+        with fitz.open(self.agent.output_pdf_path(self.doc_id)) as doc:
+            self.assertEqual(second_translation,doc[1].get_pixmap().samples)
+        with patch('app.agents.orchestrator.get_settings',return_value=self.settings):
+            recovered=DocumentAgent()
+        self.assertEqual(recovered.get_meta(self.doc_id).translated_pages,[1,2])
+
+    async def test_failed_retranslation_keeps_previous_page(self):
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig())
+        previous=self.agent.page_pdf_path(self.doc_id,1).read_bytes()
+        run=self.agent.begin_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig())
+        with fitz.open(stream=previous,filetype='pdf') as old, fitz.open(self.agent.page_pdf_path(self.doc_id,1)) as current:
+            self.assertEqual(old[0].get_pixmap().samples,current[0].get_pixmap().samples)
+        with patch.object(self.agent.composer,'compose_page',side_effect=ValueError('layout rejected')):
+            with self.assertRaisesRegex(ValueError,'layout rejected'):
+                await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(),run_id=run)
+        self.assertEqual(self.agent.get_meta(self.doc_id).translated_pages,[1])
+        self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages,[])
+        with patch.object(documents,'document_agent',self.agent):
+            self.assertEqual(documents.preview_page(self.doc_id,1,'target',1.0,run).status_code,200)
+
+    async def test_legacy_page_metadata_uses_selection_not_document_length(self):
+        import json
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig())
+        index=self.agent._index_path()
+        records=json.loads(index.read_text(encoding='utf-8'))
+        records[0].pop('translated_pages')
+        records[0]['completed_pages']=[1,2,3]
+        index.write_text(json.dumps(records),encoding='utf-8')
+        with patch('app.agents.orchestrator.get_settings',return_value=self.settings):
+            recovered=DocumentAgent()
+        self.assertEqual(recovered.get_meta(self.doc_id).translated_pages,[1])
+        self.assertEqual(recovered.get_meta(self.doc_id).completed_pages,[1])
 
 
 if __name__ == '__main__':
