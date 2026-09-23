@@ -1,0 +1,125 @@
+import { useEffect, useRef, useState } from 'react'
+import { useParams } from 'react-router-dom'
+import { api, type DocumentMeta, type TranslateResult } from '../api'
+import HomePage from './HomePage'
+import { isRunning, statusLabel } from '../documentStatus'
+
+export default function TranslatePage() {
+  const { docId } = useParams()
+  return docId ? <DocumentReader key={docId} docId={docId} /> : <HomePage />
+}
+
+function PDFPage({ docId, page, kind, revision, zoom, runId }: { docId: string; page: number; kind: 'source' | 'target'; revision: number; zoom: number; runId?: string | null }) {
+  const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  return <div className="pdf-sheet">
+    {failed ? <div className="empty-state"><p>页面加载失败</p><button className="btn" onClick={() => { setFailed(false); setAttempt(attempt + 1) }}>重新加载</button></div> : <img loading={page === 1 ? 'eager' : 'lazy'} decoding="async" alt={`${kind === 'source' ? '原文' : '译文'} PDF 第 ${page} 页`} src={`/api/documents/${docId}/pages/${page}.png?kind=${kind}&scale=${zoom > 120 ? 2.4 : 1.6}&v=${revision}&run_id=${kind === 'target' ? runId || '' : ''}&retry=${attempt}`} onError={() => setFailed(true)} />}
+  </div>
+}
+
+function DocumentReader({ docId }: { docId: string }) {
+  const [meta, setMeta] = useState<DocumentMeta | null>(null)
+  const [result, setResult] = useState<TranslateResult | null>(null)
+  const [page, setPage] = useState(1)
+  const [view, setView] = useState<'source' | 'target' | 'bilingual'>('bilingual')
+  const [zoom, setZoom] = useState(100)
+  const [busy, setBusy] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [error, setError] = useState('')
+  const viewer = useRef<HTMLDivElement>(null)
+  const exportDialog = useRef<HTMLDialogElement>(null)
+  const mutationEpoch = useRef(0)
+  const [pollEpoch, setPollEpoch] = useState(0)
+  useEffect(() => {
+    let active = true
+    let previousOutput = ''
+    let serverRevision = ''
+    let timer: number | undefined
+    let fetching = false
+    const tick = async () => {
+      if (fetching || !active) return
+      window.clearTimeout(timer)
+      fetching = true
+      const epoch = mutationEpoch.current
+      let keepPolling = true
+      try {
+        const progress = await api.getProgress(docId)
+        if (!active || epoch !== mutationEpoch.current) return
+        setMeta(progress.meta)
+        keepPolling = isRunning(progress.meta.status)
+        if (progress.revision !== serverRevision) {
+          const data = await api.getDoc(docId)
+          if (!active || epoch !== mutationEpoch.current) return
+          setMeta(data.meta)
+          setResult(data.result)
+          keepPolling = isRunning(data.meta.status)
+          serverRevision = progress.revision
+          const output = `${data.meta.translation_run_id || 'legacy'}:${data.result?.output_pdf || ''}:${data.result?.layout_report?.version || ''}:${data.meta.status === 'completed' ? data.meta.message : ''}`
+          if (output !== previousOutput) { setRevision(r => r + 1); previousOutput = output }
+        }
+        setError('')
+      } catch (e) { if (active) setError(e instanceof Error ? e.message : '加载失败') }
+      finally {
+        fetching = false
+        if (active && keepPolling) timer = window.setTimeout(() => void tick(), 2000)
+      }
+    }
+    const refresh = () => { void tick() }
+    void tick()
+    window.addEventListener('focus', refresh)
+    return () => { active = false; window.clearTimeout(timer); window.removeEventListener('focus', refresh) }
+  }, [docId, pollEpoch])
+  const running = !!meta && isRunning(meta.status)
+  const ready = !!result?.output_pdf && !!meta?.output_ready && !running && !busy
+  useEffect(() => { if (!ready) exportDialog.current?.close() }, [ready])
+  const start = async () => {
+    setBusy(true); setError('')
+    try { const next = await api.translate(docId, {source_lang: meta?.source_lang || 'en', target_lang: meta?.target_lang || 'zh'}); mutationEpoch.current += 1; setMeta(next); setResult(null); setPollEpoch(value => value + 1) }
+    catch (e) { setError(e instanceof Error ? e.message : '启动失败') }
+    finally { setBusy(false) }
+  }
+  const goPage = (value: number) => {
+    setPage(value)
+    const row = viewer.current?.querySelector<HTMLElement>(`[data-page="${value}"]`)
+    if (row && viewer.current) viewer.current.scrollTo({ top: row.offsetTop - viewer.current.offsetTop, behavior: 'smooth' })
+  }
+  const pages = Array.from({ length: meta?.page_count || 0 }, (_, i) => i + 1)
+  const exportName = `${(meta?.filename || 'document.pdf').split(/[\\/]/).pop()!.replace(/\.pdf$/i, '')}_chinese.pdf`
+  const layout = result?.layout_report
+  return <div className="page workspace pdf-workspace">
+    <header className="page-header reader-header">
+      <div><h1>{meta?.filename || '加载文档…'}</h1><p className="muted small" role="status">{statusLabel[meta?.status || ''] || '加载中'} · {Math.round(meta?.progress || 0)}%</p></div>
+      <div className="header-actions">
+        {ready && <button className="btn primary" onClick={() => exportDialog.current?.showModal()}>导出译文</button>}
+        <button className="btn ghost" disabled={busy || running || !meta} onClick={() => void start()}>{busy || running ? '正在翻译…' : result ? '重新翻译' : '开始翻译'}</button>
+      </div>
+    </header>
+    <dialog ref={exportDialog} className="export-dialog" aria-labelledby="export-title" aria-describedby="export-description">
+      <h2 id="export-title">导出译文</h2>
+      <p id="export-description">确认下载中文译文 PDF？</p>
+      <p className="export-filename">{exportName}</p>
+      <div className="header-actions">
+        <button className="btn ghost" autoFocus onClick={() => exportDialog.current?.close()}>取消</button>
+        {ready && <a className="btn primary" href={`/api/documents/${docId}/translated.pdf?v=${revision}`} download={exportName} onClick={() => exportDialog.current?.close()}>确认下载</a>}
+      </div>
+    </dialog>
+    {(running || (meta?.status === 'failed' && !!meta.completed_pages?.length)) && <div className="page-progress" role="status"><span>已完成 {meta?.completed_pages?.length || 0} / {meta?.page_count || 0} 页</span><progress max={meta?.page_count || 1} value={meta?.completed_pages?.length || 0} /><span>{meta?.status === 'failed' ? '任务中断，已完成的页面仍可阅读' : '每完成一页自动展示，无需等待全文'}</span></div>}
+    <div className="reader-toolbar pdf-toolbar"><div className="segmented">{(['source', 'target', 'bilingual'] as const).map(v => <button key={v} className={view === v ? 'active' : ''} onClick={() => setView(v)}>{v === 'source' ? '原文' : v === 'target' ? '译文' : '双语对照'}</button>)}</div><div className="pdf-controls"><button className="btn" disabled={page <= 1} onClick={() => goPage(page-1)}>上一页</button><label>页码 <select value={page} onChange={e => goPage(Number(e.target.value))}>{pages.map(p => <option key={p} value={p}>{p} / {meta?.page_count}</option>)}</select></label><button className="btn" disabled={page >= pages.length} onClick={() => goPage(page+1)}>下一页</button><label>缩放 <select value={zoom} onChange={e => setZoom(Number(e.target.value))}><option value={100}>适合宽度</option><option value={125}>125%</option><option value={150}>150%</option><option value={200}>200%</option></select></label></div></div>
+    <div className={`pdf-column-titles ${view === 'bilingual' ? 'dual' : ''}`}>{view !== 'target' && <span>原文 / ORIGINAL</span>}{view !== 'source' && <span>译文 / TRANSLATED</span>}</div>
+    <div className="pdf-scroll-view" ref={viewer} onScroll={() => { const container=viewer.current; if (!container) return; const rows=Array.from(container.querySelectorAll<HTMLElement>('[data-page]')); const current=rows.find(row => row.offsetTop + row.offsetHeight > container.scrollTop + container.offsetTop + 60); if(current) setPage(Number(current.dataset.page)) }}>
+      <div className="pdf-pages" style={{ width: `${zoom}%` }}>{pages.map(p => <section key={p} className={`pdf-page-pair ${view === 'bilingual' ? 'dual' : ''}`} data-page={p}>
+        {view !== 'target' && <div><div className="pdf-page-number">原文 · 第 {p} 页</div><PDFPage docId={docId} page={p} kind="source" revision={revision} zoom={zoom} /></div>}
+        {view !== 'source' && <div><div className="pdf-page-number">译文 · 第 {p} 页</div>{!busy && (ready || meta?.completed_pages?.includes(p)) ? <PDFPage key={`${meta?.translation_run_id}-${revision}`} docId={docId} page={p} kind="target" revision={revision} zoom={zoom} runId={meta?.translation_run_id} /> : <div className="pdf-sheet pdf-wait"><p>{meta?.status === 'failed' ? '该页尚未完成，请重试翻译' : meta?.current_page === p ? `第 ${p} 页正在翻译和排版…` : running ? `第 ${p} 页等待翻译` : '译文 PDF 尚未生成'}</p><span>原文图形与公式仍可完整查看</span></div>}</div>}
+      </section>)}</div>
+    </div>
+    <div className="pdf-viewer-foot"><span>左右同页同步阅读</span><span>共 {meta?.page_count || 0} 页</span></div>
+    {(error || meta?.status === 'failed' || layout?.status === 'failed' || !!layout?.retained_blocks?.length || !!layout?.block_outcomes?.length) && <details className="reader-processing-details">
+      <summary>处理结果{error || meta?.status === 'failed' || layout?.status === 'failed' ? ' · 处理遇到问题' : layout?.retained_blocks?.length ? ` · ${layout.retained_blocks.length} 处保留原文` : ''}</summary>
+      {error && <p className="error" role="alert">{error}</p>}
+      {meta?.status === 'failed' && <p className="error">{meta.message}</p>}
+      {layout?.status === 'failed' && <p className="error">译文文件生成失败。{layout.details?.join('；')}</p>}
+      {!!layout?.block_outcomes?.length && <p className="muted small">已完成 {layout.block_outcomes.filter(b => b.layout_status === 'inserted').length} 处翻译，{layout.block_outcomes.filter(b => b.layout_status === 'original_retained').length} 处保留原文。</p>}
+      {layout?.retained_blocks?.map((b,i) => <p key={i}><button className="text-button" onClick={() => goPage(b.page)}>第 {b.page} 页</button> · {b.reason}</p>)}
+    </details>}
+  </div>
+}
