@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import { api, type LLMConfig } from '../api'
 
 const defaultConfig: LLMConfig = {
-  provider: 'deepseek',
-  model: 'deepseek-chat',
+  provider: 'qwen',
+  model: 'qwen-plus',
   api_key: '',
-  base_url: 'https://api.deepseek.com/v1',
+  base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   max_tokens: 4096,
   system_prompt:
     '你是一位专业的学术论文翻译助手。请准确翻译学术内容，严格保留公式、数字、单位、引用编号、图表编号与专有名词。',
@@ -13,7 +13,7 @@ const defaultConfig: LLMConfig = {
   translation_base_url: '',
   translation_api_key: '',
   body_font: 'yahei',
-  vision_model: '',
+  vision_model: 'qwen-vl-max',
   vision_base_url: '',
   vision_api_key: '',
   vision_scale: 2,
@@ -47,11 +47,12 @@ export default function ModelsPage() {
   const [message, setMessage] = useState('')
   const [ok, setOk] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
+  const [loaded, setLoaded] = useState(false)
 
   useEffect(() => {
     void api
       .getLLMConfig()
-      .then(setConfig)
+      .then(saved => { setConfig(saved); setLoaded(true) })
       .catch(() => { setOk(false); setMessage('模型配置加载失败，请刷新后重试') })
   }, [])
 
@@ -62,7 +63,7 @@ export default function ModelsPage() {
       const saved = await api.saveLLMConfig(config)
       setConfig(saved)
       setOk(true)
-      setMessage('配置已保存')
+      setMessage('个人配置已保存，重新登录或服务重启后仍会保留')
     } catch (e) {
       setOk(false)
       setMessage(e instanceof Error ? e.message : '保存失败')
@@ -91,11 +92,11 @@ export default function ModelsPage() {
       <header className="page-header">
         <div>
           <h1>模型配置</h1>
-          <p className="muted">支持 DeepSeek、智谱 GLM、Kimi、通义千问等国产模型，及任意 OpenAI 兼容接口</p>
+          <p className="muted">配置仅属于当前账户，保存到数据库后持续生效。新账户默认使用通义千问。</p>
         </div>
       </header>
 
-      <div className="config-card card">
+      <fieldset className="config-card card" disabled={busy || !loaded} style={{ minWidth: 0, width: '100%' }}>
         <div className="strict-note"><strong>学术严谨模式 · 固定启用</strong><p>忠实翻译，不增删论点；保留数字、公式、单位和引用。采样参数由系统固定，任务启动后锁定模型。</p></div>
         <label>快捷预设</label>
         <div className="preset-row">
@@ -136,7 +137,7 @@ export default function ModelsPage() {
               type="password"
               value={config.api_key}
               onChange={(e) => setConfig({ ...config, api_key: e.target.value })}
-              placeholder="sk-..."
+              placeholder="输入个人 API Key；已有密钥显示为 ****"
             />
           </label>
           <label>
@@ -290,7 +291,7 @@ export default function ModelsPage() {
         </div>
 
         {message && <p className={ok ? 'success' : 'error'}>{message}</p>}
-      </div>
+      </fieldset>
     </div>
   )
 }

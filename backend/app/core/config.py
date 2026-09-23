@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     database_url: str = ""
+    default_qwen_api_key: str = ""
 
     host: str = "0.0.0.0"
     port: int = 9010

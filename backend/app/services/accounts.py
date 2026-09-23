@@ -79,9 +79,33 @@ def term_snapshot(user_id):
         return list(db.execute(select(terms.c.term).where(terms.c.user_id == user_id)).scalars())
 
 
+QWEN_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+
+
+def default_user_config():
+    from app.models.schemas import LLMConfig
+    return LLMConfig(provider='qwen', model='qwen-plus', base_url=QWEN_URL,
+                     api_key=get_settings().default_qwen_api_key, vision_model='qwen-vl-max')
+
+
 def user_config(user_id):
     from app.models.schemas import LLMConfig
-    with engine().connect() as db:
+    with engine().begin() as db:
+        # Serialize initialization and saves per account on MySQL.
+        db.execute(select(users.c.id).where(users.c.id == user_id).with_for_update()).first()
         value = db.execute(select(configs.c.value).where(configs.c.user_id == user_id)).scalar()
-    # No account is given another account's or the server's stored credentials.
-    return LLMConfig.model_validate_json(value) if value else LLMConfig()
+        if value:
+            return LLMConfig.model_validate_json(value)
+        cfg = default_user_config()
+        db.execute(configs.insert().values(user_id=user_id, value=cfg.model_dump_json()))
+        return cfg
+
+
+def save_user_config(user_id, cfg):
+    with engine().begin() as db:
+        db.execute(select(users.c.id).where(users.c.id == user_id).with_for_update()).first()
+        value = db.execute(select(configs.c.user_id).where(configs.c.user_id == user_id)).first()
+        if value:
+            db.execute(update(configs).where(configs.c.user_id == user_id).values(value=cfg.model_dump_json()))
+        else:
+            db.execute(configs.insert().values(user_id=user_id, value=cfg.model_dump_json()))

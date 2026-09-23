@@ -124,7 +124,7 @@ export const api = {
 
   getPublicConfig: () => request<LLMConfig>('/api/llm/config'),
 
-  getLLMConfig: () => request<LLMConfig>('/api/llm/config/raw'),
+  getLLMConfig: () => request<LLMConfig>('/api/llm/config'),
 
   saveLLMConfig: (config: LLMConfig) =>
     request<LLMConfig>('/api/llm/config', {
