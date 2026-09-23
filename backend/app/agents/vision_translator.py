@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.services.translation_prompt import translation_system
+from app.services.translation_trace import traced
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
 from app.services.translation_validation import translation_issue, validate_page
@@ -26,7 +27,7 @@ VISION_SYSTEM = """你是严谨的学术论文视觉翻译器。你会看到整�
 1. 必须为输入中每个 source_id 产出一条译文，不要遗漏、不要合并、不要新增 id。
 2. 以截图所见为准：上下标写成 Unicode 或 HTML <sub>/<sup>；公式变量、单位、数值、引用编号、Fig./Table 编号按所见保留。
 3. 不要把普通小数改成 Unicode 上下标（如勿将 0.75 写成 ₀.₇₅）。
-4. text_hint 仅供参考，可能因 PDF 提取丢失上下标；发现冲突时以截图为准。
+4. text_hint 是当前区块的完整原文范围，必须完整翻译到末尾；截图只辅助确认字形和上下标，不得把相邻区块或公式抄入本区块。
 5. 中文译文紧凑专业，视觉长度接近原段落，勿展开解释。
 6. 专业缩写（ADC、PLL、CMOS、AB、RCM、QoR 等）保留英文；若区块是术语表（layout_role=terms / strategy=terms_rows），缩写键保留英文，释义必须译成中文，禁止整行英文定义原样输出。页眉/页脚（chrome=header/footer）整句翻译，不要当成术语表拆开。
 7. 每个自然段独立翻译，首行缩进也是分段依据，不仅是空行。相邻 source_id 即使属于同一栏也不得合并。同一区块仍含多个自然段时，译文用空行（\\n\\n）分隔对应段落。
@@ -99,7 +100,7 @@ def _layout_budget_hint(block: LayoutBlock) -> str:
     approx_lines = max(1, round(height_pt / line_height))
     chars_per_line = int(width_pt / (font_size * 0.7))
     budget = int(approx_lines * chars_per_line * 0.85)
-    return f"约{budget}字"
+    return f"约{budget}字（仅排版参考，不得为满足字数删除任何原文信息）"
 
 
 class VisionTranslationAgent:
@@ -109,7 +110,7 @@ class VisionTranslationAgent:
         self.llm = llm or LLMService()
 
     def _block_payload(self, block: LayoutBlock) -> dict:
-        hint = (block.text or "")[:800]
+        hint = block.text or ""
         payload = {
             "source_id": block.source_id,
             "type": block.type.value if hasattr(block.type, "value") else str(block.type),
@@ -137,6 +138,7 @@ class VisionTranslationAgent:
             payload["length_hint"] = budget
         return payload
 
+    @traced("vision_translation")
     async def translate_page(
         self,
         page_blocks: list[LayoutBlock],

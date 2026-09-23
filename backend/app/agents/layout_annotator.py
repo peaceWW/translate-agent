@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from app.services.translation_trace import traced
 from app.models.schemas import BlockType, LayoutBlock, LLMConfig
 from app.services.layout_strategy import (
     STRATEGY_IDS,
@@ -146,6 +147,7 @@ class LayoutAnnotator:
         bind_style_library(page_blocks)
         return n
 
+    @traced("layout_annotation")
     async def annotate_page(
         self,
         page_blocks: list[LayoutBlock],

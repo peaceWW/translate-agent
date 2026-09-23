@@ -50,6 +50,13 @@ def translation_issue(source: str, target: str, target_lang: str = 'zh') -> str 
         restore_toc_numbers(source, target)
     except ValueError as exc:
         return str(exc)
+    # Coverage anchors must survive even when a model returns fluent Chinese.
+    # Percentages are language independent; normalize width and whitespace.
+    percent = re.compile(r'(?<![\d.])[+−-]?\d+(?:\.\d+)?\s*%')
+    percentages = lambda text: Counter(re.sub(r'\s+', '', m.group()) for m in percent.finditer(unicodedata.normalize('NFKC', text)))
+    missing = percentages(source) - percentages(target)
+    if missing:
+        return '疑似漏译：缺少关键百分比 ' + ', '.join(missing)
     language = target_lang.strip().lower()
     if language in {'zh', 'zh-cn', 'zh-tw', 'chinese', '中文', '简体中文', '繁体中文'}:
         if re.search(r'[A-Za-z]{2,}', source) and not HAN.search(source) and not HAN.search(target):

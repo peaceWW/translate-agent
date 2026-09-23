@@ -5,6 +5,7 @@ import re
 from typing import Iterable
 
 from app.services.translation_prompt import translation_system
+from app.services.translation_trace import traced
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
 from app.services.translation_validation import translation_issue
@@ -66,6 +67,7 @@ class PageRepairAgent:
     def __init__(self, llm: LLMService | None = None) -> None:
         self.llm = llm or LLMService()
 
+    @traced("page_repair")
     async def repair_page(
         self,
         page_blocks: list[LayoutBlock],

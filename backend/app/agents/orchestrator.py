@@ -5,6 +5,7 @@ import logging
 import asyncio
 from time import perf_counter
 from app.services.page_pipeline import ordered_pages
+from app.services.translation_trace import trace_scope, emit
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -273,11 +274,18 @@ class DocumentAgent:
         run_id = run_id or self.begin_translation(doc_id, req, config)
         if self._docs[doc_id].translation_run_id != run_id:
             raise ValueError("翻译任务已更新")
-        try:
-            return await self._translate_pages(doc_id, req, config)
-        except Exception as exc:
-            self.fail_translation(doc_id, str(exc))
-            raise
+        trace_path = self._doc_dir(doc_id) / 'runs' / run_id / 'translation.jsonl'
+        with trace_scope(trace_path, doc_id=doc_id, run_id=run_id,
+                         secrets=(config.api_key, config.translation_api_key, config.vision_api_key)):
+            emit('run_start', selected_pages=self._docs[doc_id].selected_pages)
+            try:
+                result = await self._translate_pages(doc_id, req, config)
+                emit('run_finish', status=result.status, qa=result.qa, layout_report=result.layout_report)
+                return result
+            except Exception as exc:
+                emit('run_error', error_type=type(exc).__name__, error=str(exc))
+                self.fail_translation(doc_id, str(exc))
+                raise
 
     async def _translate_pages(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> TranslateResult:
         meta = self._docs[doc_id]
@@ -288,7 +296,9 @@ class DocumentAgent:
         meta.message = "正在解析 PDF 版面..."
         self._save_index()
         pdf_path = self.source_pdf_path(doc_id)
+        emit("parse_start", input=str(pdf_path))
         blocks = await asyncio.to_thread(self.parser.parse, pdf_path, asset_dir=self._doc_dir(doc_id) / "assets")
+        emit("parse_finish", blocks=blocks)
         for block in blocks:
             block.meta["body_font"] = config.body_font
         from app.services.personal_terms import apply_terms
@@ -380,8 +390,10 @@ class DocumentAgent:
             if meta.selected_pages and page_number not in meta.selected_pages:
                 return page_blocks, [], {}, {}, dict(render=0, annotate=0, translate=0), 0, 0
             if use_vision:
+                emit("render_start", page=page_number)
                 await asyncio.to_thread(self.renderer.render_page, pdf_path, page_number,
                                         image_path, scale=scale)
+            emit("render_finish", page=page_number, skipped=not use_vision)
             rendered = perf_counter()
             stats = await self.layout_annotator.annotate_page(
                 page_blocks, config=config, use_llm=True,
@@ -497,6 +509,7 @@ class DocumentAgent:
                            translate=round(perf_counter()-annotated, 3))
             logger.info("page preparation doc=%s run=%s page=%s timings=%s", doc_id,
                         meta.translation_run_id, page_number, timings)
+            emit("page_validation", page=page_number, results=page_results, failed=failed, total=total)
             return page_blocks, page_results, aggregate, stats, timings, total, failed
 
         meta.status = "translating"
@@ -507,6 +520,7 @@ class DocumentAgent:
             async for page_number, values in prepared:
                 page_blocks, page_results, counts, stats, timings, total, failed = values
                 if page_number not in meta.selected_pages:
+                    emit("page_preserved", page=page_number, translated=page_number in meta.translated_pages)
                     if page_number not in meta.translated_pages:
                         await asyncio.to_thread(self.composer.copy_page, pdf_path,
                                                 self.page_pdf_path(doc_id, page_number), page_number)
@@ -534,10 +548,12 @@ class DocumentAgent:
                 meta.message = f"正在校验并排版第 {page_number}/{meta.page_count} 页（Anchor/Flow）"
                 self._save_index()
                 report = {}
+                emit("compose_start", page=page_number, blocks=page_blocks, translations=page_results)
                 # Native PDF work must not block the event loop serving progress requests.
                 await asyncio.to_thread(self.composer.compose_page, pdf_path,
                                         self.page_pdf_path(doc_id, page_number), page_number,
                                         page_blocks, page_results, report=report)
+                emit("compose_finish", page=page_number, report=report)
                 for key in page_report_keys:
                     aggregate[key] = [entry for entry in aggregate[key] if entry.get('page') != page_number]
                 timings['compose'] = round(perf_counter() - compose_started, 3)
@@ -607,8 +623,10 @@ class DocumentAgent:
         meta.current_page = None
         meta.message = "所有页面已可阅读，正在合并全文 PDF..."
         self._save_index()
+        emit("assemble_start", page_count=meta.page_count)
         await asyncio.to_thread(self.composer.assemble_pages, pdf_path, self.output_pdf_path(doc_id),
                                 [self.page_pdf_path(doc_id, p) for p in range(1, meta.page_count + 1)])
+        emit("assemble_finish", output=str(self.output_pdf_path(doc_id)))
         result.layout_report["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate.get("pixel_warnings") or aggregate.get("style_warnings") else "passed"
         if result.layout_report["status"] == "needs_review":
             result.qa.overall_pass = False

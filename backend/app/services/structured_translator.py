@@ -5,6 +5,7 @@ import re
 from typing import Optional
 
 from app.services.translation_prompt import translation_system
+from app.services.translation_trace import traced
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
 from app.services.protection import (
@@ -96,6 +97,7 @@ class StructuredTranslator:
     def __init__(self, llm: LLMService | None = None) -> None:
         self.llm = llm or LLMService()
 
+    @traced("structured_translation")
     async def translate_unit(
         self,
         unit: SemanticUnit,

@@ -4,6 +4,7 @@ import asyncio
 import logging
 from time import perf_counter
 from weakref import WeakKeyDictionary
+from uuid import uuid4
 
 import base64
 import json
@@ -16,6 +17,7 @@ from openai import AsyncOpenAI
 
 from app.core.config import get_settings
 from app.models.schemas import LLMConfig
+from app.services.translation_trace import emit
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,7 @@ class LLMService:
         return self._clients[key]
 
     async def _request(self, client, **kwargs):
+        request_id = uuid4().hex
         loop = asyncio.get_running_loop()
         if loop not in self._limits:
             self._limits[loop] = asyncio.Semaphore(self.settings.llm_concurrency)
@@ -76,16 +79,19 @@ class LLMService:
         async with self._limits[loop]:
             started = perf_counter()
             outcome = "failed"
+            emit("model_request", request_id=request_id, model=kwargs.get("model"), messages=kwargs.get("messages"), max_tokens=kwargs.get("max_tokens"))
             try:
                 # Includes SDK retries; a retry cannot restart the overall budget.
                 response = await asyncio.wait_for(client.chat.completions.create(**kwargs),
                     timeout=self.settings.llm_request_budget_seconds)
+                emit("model_response", request_id=request_id, model=kwargs.get("model"), choices=[dict(finish_reason=c.finish_reason, content=c.message.content) for c in getattr(response, "choices", [])])
                 outcome = "ok"
                 return response
             except asyncio.TimeoutError as exc:
                 outcome = "timeout"
                 raise TimeoutError(f"模型请求超过 {self.settings.llm_request_budget_seconds:g} 秒（含重试），已停止等待") from exc
             finally:
+                emit("model_timing", request_id=request_id, model=kwargs.get("model"), outcome=outcome, queue_seconds=round(started-queued,3), request_seconds=round(perf_counter()-started,3))
                 logger.info("model request model=%s queue_seconds=%.3f request_seconds=%.3f outcome=%s",
                             kwargs.get('model'), started-queued, perf_counter()-started, outcome)
 
