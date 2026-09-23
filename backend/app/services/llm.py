@@ -8,6 +8,7 @@ from weakref import WeakKeyDictionary
 import base64
 import json
 import mimetypes
+import re
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
@@ -208,14 +209,43 @@ class LLMService:
         return text
 
     async def test_connection(self, config: Optional[LLMConfig] = None) -> dict:
+        """Check every effective endpoint; exercise image input for vision."""
         cfg = config or self.load_config()
-        try:
-            text = await self.chat(
-                "Reply with exactly: OK",
-                system_prompt="You are a connection test assistant.",
-                temperature=0,
-                config=cfg,
-            )
-            return {"ok": True, "message": text[:200]}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "message": str(exc)}
+        async def check(role, label, effective, vision=False, enabled=True):
+            item = dict(role=role, label=label, model=effective.model,
+                        inherited=role != 'reasoning' and not getattr(cfg, role + '_model', ''),
+                        ok=True, status='passed')
+            if not enabled:
+                return dict(item, status='skipped', message='未启用视觉模型，当前使用文本翻译')
+            effective = effective.model_copy(update={'max_tokens': 256})
+            try:
+                if vision:
+                    from io import BytesIO
+                    from PIL import Image
+                    image = BytesIO()
+                    Image.new('RGB', (32, 32), (255, 0, 0)).save(image, format='PNG')
+                    answer = await self.chat_with_images(
+                        'What color is the square? Reply with one English color word.',
+                        [image.getvalue()], config=effective,
+                        system_prompt='Identify the color from the supplied image.')
+                    if not re.search(r'\bred\b', answer, re.I):
+                        raise ValueError('接口已响应，但图像识别校验未通过（应识别为红色）')
+                else:
+                    await self.chat('Translate to Chinese: Connection successful.', config=effective,
+                                    system_prompt='Return only the translation.', temperature=0)
+                return dict(item, message='图像输入及识别通过' if vision else '文本请求通过')
+            except Exception as exc:
+                message = str(exc)
+                for key in (cfg.api_key, cfg.translation_api_key, cfg.vision_api_key):
+                    if key:
+                        message = message.replace(key, '****')
+                return dict(item, ok=False, status='failed', message=message[:500])
+        checks = await asyncio.gather(
+            check('reasoning', '推理模型', cfg),
+            check('translation', '翻译专用模型', cfg.effective_translation_config()),
+            check('vision', '视觉翻译模型', cfg.effective_vision_config(), vision=True,
+                  enabled=cfg.has_vision_model()),
+        )
+        ok = all(item['ok'] for item in checks)
+        return {'ok': ok, 'message': '已配置模型的连接检查通过' if ok else '部分模型检查失败，请查看各项结果',
+                'checks': checks}

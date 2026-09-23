@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from app.services.translation_prompt import translation_system
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
 from app.services.translation_validation import translation_issue, validate_page
@@ -191,7 +192,7 @@ class VisionTranslationAgent:
             raw = await self.llm.chat_with_images(
                 prompt,
                 [image_path],
-                system_prompt=VISION_SYSTEM,
+                system_prompt=translation_system(VISION_SYSTEM, cfg.system_prompt),
                 config=cfg,
             )
             mapping = _parse_translations(raw)

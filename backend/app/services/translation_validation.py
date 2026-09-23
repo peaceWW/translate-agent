@@ -6,7 +6,7 @@ import unicodedata
 from collections import Counter
 
 from app.models.schemas import LayoutBlock, TranslatedBlock
-from app.services.document_structure import is_shell_block, restore_toc_numbers
+from app.services.document_structure import is_shell_block, restore_toc_numbers, is_script_symbol
 
 ICON = re.compile(r'\[\[ICON:([^\]]+)\]\]')
 HAN = re.compile(r'[\u3400-\u9fff]')
@@ -21,7 +21,7 @@ def is_literal(text: str) -> bool:
     value = text.strip()
     if not value:
         return True
-    if is_shell_block(value):
+    if is_shell_block(value) or is_script_symbol(value):
         return True
     lines = [line.strip() for line in value.splitlines() if line.strip()]
     def literal(line):

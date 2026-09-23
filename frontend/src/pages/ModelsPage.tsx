@@ -48,6 +48,7 @@ export default function ModelsPage() {
   const [ok, setOk] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const [checks, setChecks] = useState<Awaited<ReturnType<typeof api.testLLM>>['checks']>([])
 
   useEffect(() => {
     void api
@@ -73,10 +74,12 @@ export default function ModelsPage() {
   }
 
   const test = async () => {
+    setChecks([])
     setBusy(true)
     setMessage('')
     try {
       const res = await api.testLLM(config)
+      setChecks(res.checks)
       setOk(res.ok)
       setMessage(res.message)
     } catch (e) {
@@ -149,7 +152,7 @@ export default function ModelsPage() {
             />
           </label>
           <label className="full">
-            补充领域说明（不覆盖学术翻译规则）
+            翻译补充要求（三种翻译路径均生效，不覆盖完整性规则）
             <textarea
               rows={5}
               value={config.system_prompt}
@@ -286,10 +289,11 @@ export default function ModelsPage() {
             保存配置
           </button>
           <button className="btn ghost" disabled={busy} onClick={() => void test()}>
-            测试连接
+            分别测试三个模型
           </button>
         </div>
 
+        {checks.length > 0 && <div aria-live="polite" className="model-checks">{checks.map(check => <div className="notice" key={check.role}><strong>{check.label} · {check.model}{check.inherited ? '（沿用推理配置）' : ''}</strong><p className={check.status === 'skipped' ? 'muted' : check.ok ? 'success' : 'error'}>{check.status === 'skipped' ? '未测试' : check.ok ? '通过' : '失败'}：{check.message}</p></div>)}</div>}
         {message && <p className={ok ? 'success' : 'error'}>{message}</p>}
       </fieldset>
     </div>

@@ -4,6 +4,7 @@ import json
 import re
 from typing import Optional
 
+from app.services.translation_prompt import translation_system
 from app.models.schemas import LayoutBlock, LLMConfig, TranslatedBlock
 from app.services.llm import LLMService
 from app.services.protection import (
@@ -117,7 +118,7 @@ class StructuredTranslator:
         if layout_hint:
             prompt += f"\n排版约束：{layout_hint}"
         cfg = (config or self.llm.load_config()).effective_translation_config()
-        raw = await self.llm.chat(prompt, config=cfg, system_prompt=STRUCTURED_SYSTEM)
+        raw = await self.llm.chat(prompt, config=cfg, system_prompt=translation_system(STRUCTURED_SYSTEM, cfg.system_prompt))
         mapping = _parse_translations(raw)
         segments = _apply_translations(unit, mapping)
         assembled = assemble_segments(segments).strip()

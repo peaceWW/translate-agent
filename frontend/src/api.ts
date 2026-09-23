@@ -135,7 +135,7 @@ export const api = {
     }),
 
   testLLM: (config: LLMConfig) =>
-    request<{ ok: boolean; message: string }>('/api/llm/test', {
+    request<{ ok: boolean; message: string; checks: { role: string; label: string; model: string; inherited: boolean; ok: boolean; status: string; message: string }[] }>('/api/llm/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),

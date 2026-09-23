@@ -12,7 +12,7 @@ import fitz
 from app.services.pdf_runtime import serialized_pdf
 from app.services.toc_layout import TocContent, toc_content, insert_toc
 from app.services.translation_validation import translation_issue, is_literal
-from app.services.document_structure import field_rows, is_shell_block, restore_toc_numbers
+from app.services.document_structure import field_rows, is_shell_block, restore_toc_numbers, is_script_symbol
 from app.models.schemas import LayoutBlock, TranslatedBlock
 from app.services.math_layout import (
     TOC_CSS_RULES,
@@ -35,7 +35,7 @@ from app.services.pdf_text import (
 )
 from app.services.pdf_artwork import visible_vector_regions
 
-LAYOUT_VERSION = 26
+LAYOUT_VERSION = 27
 # 正文字号比原文小两磅。同字号下中文全角字形比英文大，减两磅后更容易落进原框。
 BODY_FONT_REDUCE_PT = 0.0
 logger = logging.getLogger(__name__)
@@ -537,6 +537,13 @@ class PDFComposerService:
                 for page_index, page in enumerate(doc):
                     control_maps = font_control_maps(source[page_index])
                     originals = [b for b in layout_blocks if b.page == page_index + 1]
+                    # Defend against stale annotations that re-enabled formulas
+                    # as footers or expanded standalone variables into prose.
+                    for b in originals:
+                        if b.type.value == 'formula' or is_script_symbol(b.text):
+                            b.translate = False
+                            b.protected = True
+                            b.meta.pop('chrome', None)
                     raw_blocks = [b for b in source[page_index].get_text('dict')['blocks'] if b['type'] == 0]
                     # Display formulas are LOCK; inline_math scraps are not (Step A).
                     def _is_display_lock(b: LayoutBlock) -> bool:

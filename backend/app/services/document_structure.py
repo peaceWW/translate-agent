@@ -51,3 +51,8 @@ def restore_toc_numbers(source: str, target: str) -> str:
         else:
             raise ValueError('目录条目缺少完整标题或分隔符')
     return '\n'.join(fixed)
+
+
+def is_script_symbol(text: str) -> bool:
+    """Standalone mathematical variable, not prose containing a variable."""
+    return bool(re.fullmatch(r'[A-Za-zΑ-ω]{1,3}(?:<(?:sub|sup)>[A-Za-zΑ-ω0-9+−-]{1,8}</(?:sub|sup)>){1,2}[.,;]?', text.strip()))
