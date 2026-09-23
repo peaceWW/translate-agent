@@ -33,7 +33,13 @@ check() {
     if [[ ${DEPLOY:-true} == true ]]; then
         [[ $(hostname -s) == "$TARGET_HOST" ]] || { log "当前节点不是目标工作站 $TARGET_HOST"; exit 1; }
         command -v systemctl >/dev/null
-        sudo -n true || { log '注册 systemd 服务需要节点已有非交互 sudo 权限'; exit 1; }
+        if [[ ${SYSTEMD_PREINSTALLED:-false} == true ]]; then
+            systemctl cat "$SERVICE" >/dev/null
+            [[ "$(systemctl show "$SERVICE" -p ExecStart --value)" == *"--port $APP_PORT "* ]] || { log 'APP_PORT 与预安装的服务端口不一致'; exit 1; }
+            sudo -n -l /usr/bin/systemctl restart "$SERVICE" >/dev/null || { log '需要重启本项目服务的 sudo 权限'; exit 1; }
+        else
+            sudo -n true || { log '注册 systemd 服务需要节点已有非交互 sudo 权限'; exit 1; }
+        fi
     fi
     configure_fonts
     log '环境检查通过'
@@ -111,12 +117,18 @@ EOF
             if [[ -n "$old" && -f "$previous_unit" ]]; then
                 ln -sfn "$old" "$APP_HOME/current.next"
                 mv -Tf "$APP_HOME/current.next" "$APP_HOME/current"
-                sudo -n install -m 644 "$previous_unit" "/etc/systemd/system/$SERVICE.service"
-                sudo -n systemctl daemon-reload
+                if [[ ${SYSTEMD_PREINSTALLED:-false} != true ]]; then
+                    sudo -n install -m 644 "$previous_unit" "/etc/systemd/system/$SERVICE.service"
+                    sudo -n systemctl daemon-reload
+                fi
                 sudo -n systemctl restart "$SERVICE"
                 log '已恢复旧版本；请检查服务状态'
             else
-                sudo -n systemctl disable --now "$SERVICE" || true
+                if [[ ${SYSTEMD_PREINSTALLED:-false} == true ]]; then
+                    sudo -n /usr/bin/systemctl stop "$SERVICE" || true
+                else
+                    sudo -n systemctl disable --now "$SERVICE" || true
+                fi
                 log '首次部署失败，没有旧版本可恢复'
             fi
         fi
@@ -125,11 +137,15 @@ EOF
     trap 'trap - ERR INT TERM; rollback; exit 130' INT TERM
     # Mark before the first system change so partial installation also rolls back.
     switched=true
-    sudo -n install -m 644 "$unit" "/etc/systemd/system/$SERVICE.service"
-    sudo -n systemctl daemon-reload
+    if [[ ${SYSTEMD_PREINSTALLED:-false} != true ]]; then
+        sudo -n install -m 644 "$unit" "/etc/systemd/system/$SERVICE.service"
+        sudo -n systemctl daemon-reload
+    fi
     ln -sfn "$release" "$APP_HOME/current.next"
     mv -Tf "$APP_HOME/current.next" "$APP_HOME/current"
-    sudo -n systemctl enable "$SERVICE"
+    if [[ ${SYSTEMD_PREINSTALLED:-false} != true ]]; then
+        sudo -n systemctl enable "$SERVICE"
+    fi
     sudo -n systemctl restart "$SERVICE"
     healthy=false
     for i in {1..30}; do

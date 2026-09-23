@@ -1,5 +1,9 @@
 pipeline {
     agent any
+    environment {
+        PATH = "/opt/academic-translate-tools/bin:/opt/nodejs/bin:${env.PATH}"
+        SYSTEMD_PREINSTALLED = 'true'
+    }
     options {
         disableConcurrentBuilds()
         skipDefaultCheckout(true)

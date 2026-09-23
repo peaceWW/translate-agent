@@ -1,5 +1,13 @@
 # Jenkins 无 Docker 部署
 
+## 当前服务器配置
+
+当前 Jenkinsfile 为 `sh-AI-WS121` 配置了 `/opt/nodejs/bin` 和 `/opt/academic-translate-tools/bin`，Python 3.13 独立安装，不替换系统 Python。
+
+`SYSTEMD_PREINSTALLED=true` 表示 `academic-translate.service` 已由管理员预装并启用开机启动，固定监听 9010。Jenkins 仅有重启、停止本项目服务的 sudo 权限，不需要安装服务文件或通用 sudo 权限。部署仍会构建新版本、切换 current、健康检查并在失败时回退。修改端口需要同时更新管理员维护的服务配置。
+
+当前部署目录为 `/data/jenkins/academic-translate`。首次构建成功后访问 `http://192.168.21.121:9010`。
+
 ## 导入步骤
 
 1. 新建 Pipeline 任务，选择 **Pipeline script from SCM**。
