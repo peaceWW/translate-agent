@@ -12,6 +12,13 @@ TARGET_HOST=${TARGET_HOST:-sh-AI-WS121}
 APP_HOME="${HOME}/academic-translate"
 SERVICE=academic-translate
 log() { printf '[%s] %s\n' "$(date -Is)" "$*"; }
+install_dependencies() {
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "$1" -r backend/requirements.txt
+    else
+        "$1" -m pip install -r backend/requirements.txt
+    fi
+}
 configure_fonts() {
     # Package-provided Noto fonts, or administrator-supplied files. Never silently
     # copy Windows fonts or download an unpinned font during a deployment.
@@ -47,7 +54,7 @@ check() {
 build() {
     check
     "$PYTHON_BIN" -m venv .ci-venv
-    .ci-venv/bin/python -m pip install -r backend/requirements.txt
+    install_dependencies .ci-venv/bin/python
     # Temporary test data stays out of the deployable artifact.
     export DATA_DIR="$ROOT/ci-output/test-data"
     (cd backend && ../.ci-venv/bin/python -m unittest discover -s tests -v)
@@ -67,7 +74,7 @@ deploy() {
     mkdir "$release"
     tar -xzf ci-output/academic-translate.tar.gz -C "$release"
     "$PYTHON_BIN" -m venv "$release/.venv"
-    "$release/.venv/bin/python" -m pip install -r "$release/backend/requirements.txt"
+    install_dependencies "$release/.venv/bin/python"
     envfile="$APP_HOME/shared/backend.env"
     if [[ ! -f "$envfile" ]]; then
         printf '# Optional model and runtime settings; configure model credentials in the web UI.\n' > "$envfile"
