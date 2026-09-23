@@ -293,11 +293,12 @@ class DocumentAgent:
         assert result is not None
         meta.status = "parsing"
         meta.progress = 5
-        meta.message = "正在解析 PDF 版面..."
+        meta.message = f"正在解析本次选中的 {len(meta.selected_pages)} 页版面..."
         self._save_index()
         pdf_path = self.source_pdf_path(doc_id)
-        emit("parse_start", input=str(pdf_path))
-        blocks = await asyncio.to_thread(self.parser.parse, pdf_path, asset_dir=self._doc_dir(doc_id) / "assets")
+        emit("parse_start", input=str(pdf_path), pages=meta.selected_pages)
+        blocks = await asyncio.to_thread(self.parser.parse, pdf_path, asset_dir=self._doc_dir(doc_id) / "assets",
+                                         pages=meta.selected_pages)
         emit("parse_finish", blocks=blocks)
         for block in blocks:
             block.meta["body_font"] = config.body_font
@@ -326,6 +327,25 @@ class DocumentAgent:
         if req.repair_only and snapshot.exists():
             retry_cache = json.loads(snapshot.read_text(encoding='utf8'))
         contexts = [b.model_copy(deep=True) for b in blocks]
+        context_pages = set(meta.selected_pages) | {b.page for b in contexts}
+        context_lock = asyncio.Lock()
+
+        async def repair_context(page_number):
+            # Adjacent pages are only needed if translation fails. Cache them
+            # within this run, without adding them to translation/layout output.
+            neighbors = {p for p in (page_number - 1, page_number + 1) if 1 <= p <= meta.page_count}
+            async with context_lock:
+                missing = sorted(neighbors - context_pages)
+                if missing:
+                    emit("context_parse_start", pages=missing, for_page=page_number)
+                    extra = await asyncio.to_thread(self.parser.parse, pdf_path,
+                        asset_dir=self._doc_dir(doc_id) / "assets", pages=missing)
+                    contexts.extend(extra)
+                    context_pages.update(missing)
+                    emit("context_parse_finish", pages=missing, for_page=page_number, blocks=extra)
+            return ([b for b in contexts if b.page == page_number - 1],
+                    [b for b in contexts if b.page == page_number + 1])
+
         annotate_stats = dict(pages=0, candidates=0, llm=0, heuristic=0, failed=0)
 
         aggregate = dict(version=LAYOUT_VERSION, status="in_progress", translated_blocks=0,
@@ -483,8 +503,7 @@ class DocumentAgent:
                 if tb.translated_text.startswith('[翻译失败:')
             )
             if failed:
-                prev_blocks = [b for b in contexts if b.page == page_number - 1]
-                next_blocks = [b for b in contexts if b.page == page_number + 1]
+                prev_blocks, next_blocks = await repair_context(page_number)
                 page_results, repaired = await self.page_repair.repair_page(
                     page_blocks, page_results,
                     source_lang=req.source_lang, target_lang=req.target_lang,

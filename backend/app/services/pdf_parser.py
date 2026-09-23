@@ -152,14 +152,21 @@ class PDFParserService:
     """Parse PDF into a layout tree of blocks with bbox and translate flags."""
 
     @serialized_pdf
-    def parse(self, pdf_path: Path, asset_dir: Optional[Path] = None) -> list[LayoutBlock]:
+    def parse(self, pdf_path: Path, asset_dir: Optional[Path] = None,
+              *, pages: Optional[list[int]] = None) -> list[LayoutBlock]:
+        """Parse only requested 1-based pages; None retains full-document behavior."""
         fitz.TOOLS.set_small_glyph_heights(True)
         doc = fitz.open(pdf_path)
+        selected = list(range(1, len(doc) + 1)) if pages is None else sorted(set(pages))
+        if any(type(number) is not int or number < 1 or number > len(doc) for number in selected):
+            doc.close()
+            raise ValueError("解析页码超出文档范围")
         blocks: list[LayoutBlock] = []
         asset_dir = asset_dir or pdf_path.parent / f"{pdf_path.stem}_assets"
         asset_dir.mkdir(parents=True, exist_ok=True)
 
-        for page_index in range(len(doc)):
+        for page_number in selected:
+            page_index = page_number - 1
             page = doc[page_index]
             page_dict = page.get_text("dict")
             control_maps = font_control_maps(page)

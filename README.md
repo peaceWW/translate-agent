@@ -273,6 +273,13 @@ npm run build
 
 `frontend/checks/pdf-browser-check.mjs` 提供依赖本地样本和运行中服务的浏览器检查；使用前请核对脚本中的目标文档与运行参数。涉及排版的修改还应渲染目标页，检查截图与最终 PDF 的实际效果。
 
+### 选页解析优化
+
+选页翻译只解析本次所选页的文字、坐标、图片和字体；未选页直接保留原页或已有译文。
+仅在翻译失败、需要页级修复时，按需解析相邻页作为上下文；这些页面不加入本次翻译，且同一任务内复用解析结果。
+日志 `parse_start.pages` 记录初始解析范围，`context_parse_start.pages` 记录补充上下文范围。
+最终导出的 PDF 仍保留完整页数，因此原页复制和全文合并仍有开销。
+
 ### 翻译过程诊断日志
 
 每次翻译生成独立的 UTF-8 JSONL 文件：`DATA_DIR/docs/<doc_id>/runs/<run_id>/translation.jsonl`。

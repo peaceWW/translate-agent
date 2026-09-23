@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch, AsyncMock, Mock
 from types import SimpleNamespace
 import fitz
 from fastapi import HTTPException
@@ -33,7 +33,8 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
             doc.save(self.agent.source_pdf_path(self.doc_id))
         self.agent._docs[self.doc_id] = DocumentMeta(doc_id=self.doc_id, filename='paper.pdf',
             page_count=3, created_at='2026-09-17T00:00:00Z')
-        self.agent.parser = SimpleNamespace(parse=lambda *a, **kw: [b.model_copy(deep=True) for b in self.blocks])
+        self.agent.parser = SimpleNamespace(parse=Mock(side_effect=lambda *a, **kw: [
+            b.model_copy(deep=True) for b in self.blocks if kw.get("pages") is None or b.page in kw["pages"]]))
         self.agent.layout_annotator = SimpleNamespace(annotate_page=AsyncMock(return_value={}))
         self.entered_second = asyncio.Event()
         self.continue_second = asyncio.Event()
@@ -211,11 +212,31 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent.structured.translate_page_units=track
         await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig())
         self.assertEqual(calls,[1])
+        self.assertEqual(self.agent.parser.parse.call_count, 1)
+        self.assertEqual(self.agent.parser.parse.call_args.kwargs["pages"], [1])
         self.assertFalse(self.entered_second.is_set())
         with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, fitz.open(self.agent.output_pdf_path(self.doc_id)) as target:
             self.assertEqual(len(target),3)
             for page in (1,2):
                 self.assertEqual(source[page].get_pixmap().samples,target[page].get_pixmap().samples)
+
+    async def test_failed_selected_page_loads_neighbors_only_for_repair(self):
+        self.continue_second.set()
+        self.fail_second = True
+        async def failed(blocks, **kwargs):
+            return [TranslatedBlock(source_id=b.source_id, page=b.page, type=b.type,
+                source_text=b.text, translated_text='[翻译失败: simulated]', translate=True) for b in blocks]
+        self.agent.structured.translate_page_units = failed
+        self.agent.page_repair = SimpleNamespace(repair_page=AsyncMock(
+            side_effect=lambda blocks, results, **kwargs: (results, 0)))
+        await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[2]), LLMConfig())
+        self.assertEqual([call.kwargs['pages'] for call in self.agent.parser.parse.call_args_list],
+                         [[2], [1, 3]])
+        context = self.agent.page_repair.repair_page.call_args.kwargs
+        self.assertEqual([b.page for b in context['prev_blocks']], [1])
+        self.assertEqual([b.page for b in context['next_blocks']], [3])
+        self.assertEqual({b.page for b in self.agent.get_layout(self.doc_id)}, {2})
+        self.assertEqual({b.page for b in self.agent.get_result(self.doc_id).blocks}, {2})
 
     async def test_incremental_selection_retains_pages_and_retries_only_selection(self):
         self.continue_second.set()
