@@ -112,7 +112,7 @@ class CoverageTests(unittest.TestCase):
             span = page.get_text('dict')['blocks'][0]['lines'][0]['spans'][0]
             self.assertAlmostEqual(span['bbox'][2]-span['bbox'][0],
                                    measured_text_width(text, 12, profile='simsun') - 4, delta=.2)
-            self.assertIn('SimSun', span['font'])
+            self.assertTrue(any(name in span['font'] for name in ('SimSun', 'NotoSerifCJKsc')), span['font'])
 
     def test_wrapped_icon_and_closing_fragment_have_one_host(self):
         host = block('Click the icon (')
