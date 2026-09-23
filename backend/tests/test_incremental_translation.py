@@ -203,6 +203,21 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.blocks[1].qa['cached_translation'])
         self.assertEqual(result.blocks[0].translated_text, result.blocks[1].translated_text)
 
+    async def test_selected_pages_skip_models_and_preserve_unselected_pixels(self):
+        calls=[]
+        original=self.agent.structured.translate_page_units
+        async def track(blocks, **kwargs):
+            calls.extend(b.page for b in blocks if b.translate)
+            return await original(blocks, **kwargs)
+        self.agent.structured.translate_page_units=track
+        await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig())
+        self.assertEqual(calls,[1])
+        self.assertFalse(self.entered_second.is_set())
+        with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, fitz.open(self.agent.output_pdf_path(self.doc_id)) as target:
+            self.assertEqual(len(target),3)
+            for page in (1,2):
+                self.assertEqual(source[page].get_pixmap().samples,target[page].get_pixmap().samples)
+
 
 if __name__ == '__main__':
     unittest.main()

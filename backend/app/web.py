@@ -15,7 +15,7 @@ class SPAFiles(StaticFiles):
             return await super().get_response(path, scope)
         except HTTPException as exc:
             # Only application routes fall back; missing assets must remain 404.
-            if exc.status_code == 404 and (path in ('translate', 'history', 'models')
+            if exc.status_code == 404 and (path in ('translate', 'history', 'models', 'terms')
                                           or path.startswith('translate/')):
                 return await super().get_response('index.html', scope)
             raise

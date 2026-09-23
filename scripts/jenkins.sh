@@ -87,7 +87,11 @@ deploy() {
     (cd "$release/backend" && DATA_DIR="$APP_HOME/shared/data" "$release/.venv/bin/python" -c 'from app.services.pdf_fonts import _measurement_font; assert all(_measurement_font(b,p).has_glyph(ord("中")) for p in ("yahei","simsun") for b in (False,True))')
     old=$(readlink -f "$APP_HOME/current" || true)
     if systemctl is-active --quiet "$SERVICE"; then
-        curl -fsS --max-time 10 "http://127.0.0.1:$APP_PORT/api/documents" > "$release/tasks.json"
+        if [[ -f "$APP_HOME/shared/data/documents.json" ]]; then
+            cp "$APP_HOME/shared/data/documents.json" "$release/tasks.json"
+        else
+            printf '[]' > "$release/tasks.json"
+        fi
         "$release/.venv/bin/python" -c 'import json,sys; assert not any(x["status"] in {"queued","parsing","annotating","translating","qa","composing"} for x in json.load(open(sys.argv[1]))), "存在运行中的翻译任务，暂停发布"' "$release/tasks.json"
     fi
     unit="$release/$SERVICE.service"

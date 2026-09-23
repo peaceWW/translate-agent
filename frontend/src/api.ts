@@ -1,4 +1,5 @@
 export type DocumentMeta = {
+  selected_pages?: number[] | null
   translation_model?: string
   translation_provider?: string
   output_ready?: boolean
@@ -66,8 +67,9 @@ export type LLMConfig = {
   vision_scale: number
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
+  if (res.status === 401 && !url.startsWith("/api/auth")) window.dispatchEvent(new Event("session-expired"))
   if (!res.ok) {
     const text = await res.text()
     throw new Error(text || res.statusText)
@@ -95,7 +97,7 @@ export const api = {
   getProgress: (docId: string) =>
     request<{ meta: DocumentMeta; revision: string }>(`/api/documents/${docId}/progress`),
 
-  translate: (docId: string, body?: { source_lang?: string; target_lang?: string; repair_only?: boolean }) =>
+  translate: (docId: string, body?: { source_lang?: string; target_lang?: string; repair_only?: boolean; pages?: number[] }) =>
     request<DocumentMeta>(`/api/documents/${docId}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

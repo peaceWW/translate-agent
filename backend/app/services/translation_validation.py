@@ -85,7 +85,9 @@ def validate_result(block: LayoutBlock, result: TranslatedBlock, target_lang: st
             status = 'failed'
         issue = result.qa.get('translation_reason', result.translated_text)
     else:
-        issue = translation_issue(result.source_text, result.translated_text, target_lang)
+        from app.services.personal_terms import term_issue
+        issue = (term_issue(result.source_text, result.translated_text, block.meta.get('personal_terms', []))
+                 or translation_issue(result.source_text, result.translated_text, target_lang))
         status = ('unchanged_suspected' if issue and '疑似漏译' in issue else
                   'failed' if issue else 'protected' if is_literal(result.source_text) else 'translated')
         if issue:
