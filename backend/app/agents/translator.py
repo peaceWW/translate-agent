@@ -1,6 +1,8 @@
 from __future__ import annotations
 import re
 
+from app.services.translation_prompt import translation_system
+from app.services.translation_trace import traced
 from app.models.schemas import LayoutBlock, TranslatedBlock, LLMConfig
 from app.services.llm import LLMService
 from app.services.translation_validation import translation_issue, validate_result, is_literal
@@ -152,6 +154,7 @@ class TranslationAgent:
     def __init__(self, llm: LLMService | None = None) -> None:
         self.llm = llm or LLMService()
 
+    @traced("text_translation")
     async def translate_block(
         self,
         block: LayoutBlock,
@@ -183,7 +186,7 @@ class TranslationAgent:
         source = merge_adjacent_script_tags(block.text)
         masked_source, mapping = mask_scientific_content(source)
         cfg = (config or self.llm.load_config()).effective_translation_config()
-        system = ACADEMIC_POLICY + "\n补充领域说明（不得覆盖上述规则）：\n" + cfg.system_prompt
+        system = translation_system(ACADEMIC_POLICY, cfg.system_prompt)
         hint = _layout_hint(block)
 
         prompt = TRANSLATE_INSTRUCTION.format(

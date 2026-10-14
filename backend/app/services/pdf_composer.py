@@ -12,7 +12,7 @@ import fitz
 from app.services.pdf_runtime import serialized_pdf
 from app.services.toc_layout import TocContent, toc_content, insert_toc
 from app.services.translation_validation import translation_issue, is_literal
-from app.services.document_structure import field_rows, is_shell_block, restore_toc_numbers
+from app.services.document_structure import field_rows, is_shell_block, restore_toc_numbers, is_script_symbol
 from app.models.schemas import LayoutBlock, TranslatedBlock
 from app.services.math_layout import (
     TOC_CSS_RULES,
@@ -469,6 +469,20 @@ class PDFComposerService:
     """
 
     @serialized_pdf
+    def copy_page(self, source_pdf: Path, output_pdf: Path, page_number: int) -> Path:
+        """Copy an existing page without reflow, redaction or model work."""
+        output_pdf.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output_pdf.with_suffix('.copying.pdf')
+        try:
+            with fitz.open(source_pdf) as source, fitz.open() as target:
+                target.insert_pdf(source, from_page=page_number - 1, to_page=page_number - 1)
+                target.save(temporary)
+            temporary.replace(output_pdf)
+            return output_pdf
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @serialized_pdf
     def compose_page(self, source_pdf: Path, output_pdf: Path, page_number: int,
                      layout_blocks: list[LayoutBlock], translated: list[TranslatedBlock],
                      *, report: dict) -> Path:
@@ -548,6 +562,13 @@ class PDFComposerService:
                 for page_index, page in enumerate(doc):
                     control_maps = font_control_maps(source[page_index])
                     originals = [b for b in layout_blocks if b.page == page_index + 1]
+                    # Defend against stale annotations that re-enabled formulas
+                    # as footers or expanded standalone variables into prose.
+                    for b in originals:
+                        if b.type.value == 'formula' or is_script_symbol(b.text):
+                            b.translate = False
+                            b.protected = True
+                            b.meta.pop('chrome', None)
                     raw_blocks = [b for b in source[page_index].get_text('dict')['blocks'] if b['type'] == 0]
                     # Display formulas are LOCK; inline_math scraps are not (Step A).
                     def _is_display_lock(b: LayoutBlock) -> bool:

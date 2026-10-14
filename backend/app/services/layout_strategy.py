@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import re
-from app.services.document_structure import field_rows
+from app.services.document_structure import field_rows, is_script_symbol
 from app.services.terms_layout import (
     _is_abbrev_token, _definition_looks_prose, _LEADING_ABBREV_DEF,
     is_terms_heading, is_terms_abbrev_key, parse_terms_entries, format_terms_html, TERMS_CSS_RULES,
@@ -154,6 +154,11 @@ def tag_page_chrome(blocks: list[LayoutBlock]) -> int:
     for block in blocks:
         if block.meta.get('region_kind') == 'rotated_text':
             continue
+        if block.type == BlockType.FORMULA or is_script_symbol(block.text):
+            block.translate = False
+            block.protected = True
+            block.meta.pop('chrome', None)
+            continue
         if block.type == BlockType.CAPTION:
             continue
         if block.type in {BlockType.HEADER, BlockType.FOOTER, BlockType.PAGE_NUMBER}:
@@ -197,7 +202,7 @@ def _enable_chrome_translation(block: LayoutBlock) -> None:
     """Running titles are translated; bare page numbers stay as-is."""
     kind = str(block.meta.get("chrome") or "")
     text = (block.text or "").strip()
-    if kind not in {"header", "footer"} or not text or text.isdigit():
+    if block.type == BlockType.FORMULA or is_script_symbol(text) or kind not in {"header", "footer"} or not text or text.isdigit():
         return
     block.translate = True
     block.protected = False
@@ -489,13 +494,24 @@ def heuristic_strategy(
     return plan_from_strategy_id(StrategyId.BODY_FLOW.value)
 
 
+def is_wrapped_prose(block: LayoutBlock) -> bool:
+    """Printed paragraph wraps are not semantic cover/field line breaks."""
+    return (block.type == BlockType.PARAGRAPH and not field_rows(block.text)
+            and not block.meta.get('toc') and not block.meta.get('terms')
+            and ('\n' in block.text or bool(block.meta.get('paragraph_part')))
+            and len(re.findall(r'[A-Za-z]{2,}', block.text)) >= 12
+            and block.text.rstrip().endswith(('.', ')', '。')))
+
+
 def resolve_compose_plan(
     block: LayoutBlock,
     *,
     text: str | None = None,
     source_text: str | None = None,
 ) -> ComposePlan:
-    """Use the bound style when present. Never re-classify from the translation."""
+    """Use the bound style, with source-based safeguards for prose."""
+    if is_wrapped_prose(block):
+        return plan_from_strategy_id(StrategyId.BODY_FLOW.value)
     if field_rows(block.text):
         return plan_from_strategy_id(StrategyId.KEEP_BREAKS.value)
     sid = normalize_strategy_id(block.meta.get("strategy_id"))
@@ -537,6 +553,8 @@ _BODY_STYLE_DELTA_PT = 2.0
 
 
 def _style_family(block: LayoutBlock) -> str:
+    if is_wrapped_prose(block):
+        return "body"
     if block.meta.get("chrome") == "header" or block.type == BlockType.HEADER:
         return "header"
     if block.meta.get("chrome") == "footer" or block.type == BlockType.FOOTER:
@@ -604,7 +622,7 @@ def bind_style_library(page_blocks: list[LayoutBlock]) -> list[dict]:
         align = str(block.meta.get("align") or "left")
         if align not in {"left", "center", "right", "justify"}:
             align = "left"
-        single_line = code in {"header", "footer", "label"} or (
+        single_line = (code in {"header", "footer", "label"} and "\n" not in block.text) or (
             code == "heading" and "\n" not in block.text
             and block.bbox.y1 - block.bbox.y0 <= 32)
         spec = {

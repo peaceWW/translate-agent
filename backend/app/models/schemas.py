@@ -74,6 +74,7 @@ class DocumentMeta(BaseModel):
     output_ready: bool = False
     translation_run_id: Optional[str] = None
     completed_pages: list[int] = Field(default_factory=list)
+    translated_pages: list[int] = Field(default_factory=list)
     current_page: Optional[int] = None
 
 

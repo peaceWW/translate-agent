@@ -174,7 +174,7 @@ class PDFParserService:
         if doc.needs_pass:
             doc.close()
             raise ValueError('PDF 需要打开密码，请上传已解锁且有翻译权限的副本')
-        if pages is not None and (not pages or any(type(p) is not int or not 1 <= p <= len(doc) for p in pages)):
+        if pages is not None and any(type(p) is not int or not 1 <= p <= len(doc) for p in pages):
             doc.close()
             raise ValueError('页码必须是 PDF 范围内的正整数')
         blocks: list[LayoutBlock] = []

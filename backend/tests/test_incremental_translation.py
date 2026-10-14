@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch, AsyncMock, Mock
 from types import SimpleNamespace
 import fitz
 from fastapi import HTTPException
@@ -33,7 +33,8 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
             doc.save(self.agent.source_pdf_path(self.doc_id))
         self.agent._docs[self.doc_id] = DocumentMeta(doc_id=self.doc_id, filename='paper.pdf',
             page_count=3, created_at='2026-09-17T00:00:00Z')
-        self.agent.parser = SimpleNamespace(parse=lambda *a, **kw: self.blocks)
+        self.agent.parser = SimpleNamespace(parse=Mock(side_effect=lambda *a, **kw: [
+            b.model_copy(deep=True) for b in self.blocks if kw.get("pages") is None or b.page in kw["pages"]]))
         self.agent.layout_annotator = SimpleNamespace(annotate_page=AsyncMock(return_value={}))
         self.entered_second = asyncio.Event()
         self.continue_second = asyncio.Event()
@@ -133,13 +134,12 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent.begin_translation(self.doc_id, TranslateRequest(), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
         self.assertNotEqual(meta.translation_run_id, old_run)
         self.assertEqual(meta.completed_pages, [])
-        self.assertEqual(self.agent.get_result(self.doc_id).blocks, [])
+        self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks], [1])
         with patch.object(documents, 'document_agent', self.agent):
             with self.assertRaises(HTTPException) as changed:
                 documents.preview_page(self.doc_id, 1, 'target', 1.0, old_run)
             self.assertEqual(changed.exception.status_code, 409)
-            with self.assertRaises(HTTPException):
-                documents.preview_page(self.doc_id, 1, 'target', 1.0, meta.translation_run_id)
+            self.assertEqual(documents.preview_page(self.doc_id, 1, 'target', 1.0, meta.translation_run_id).status_code, 200)
 
     async def test_layout_failure_does_not_publish_that_page(self):
         original = self.agent.composer.compose_page
@@ -215,6 +215,8 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages, [1])
         self.assertFalse(self.agent.page_pdf_path(self.doc_id, 2).exists())
         self.assertFalse(self.agent.page_pdf_path(self.doc_id, 3).exists())
+        self.assertEqual(self.agent.parser.parse.call_count, 1)
+        self.assertEqual(self.agent.parser.parse.call_args.kwargs["pages"], [1])
         self.assertFalse(self.entered_second.is_set())
         with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, fitz.open(self.agent.output_pdf_path(self.doc_id)) as target:
             self.assertEqual(len(target),3)
@@ -222,7 +224,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(source[page].get_pixmap().samples,target[page].get_pixmap().samples)
 
     async def test_unselected_preview_is_source_before_any_translation_completes(self):
-        run = self.agent.begin_translation(self.doc_id, TranslateRequest(pages=[2]), LLMConfig())
+        run = self.agent.begin_translation(self.doc_id, TranslateRequest(pages=[2]), LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
         with patch.object(documents, 'document_agent', self.agent):
             for status in ('queued', 'translating', 'failed'):
                 self.agent.get_meta(self.doc_id).status = status
@@ -272,11 +274,93 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent.output_pdf_path(self.doc_id).read_bytes(), before)
 
     async def test_pending_translation_cannot_upload_old_output(self):
-        self.agent.begin_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig())
+        self.agent.begin_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
         with patch.object(self.agent.object_files, 'put') as put:
             with self.assertRaises(ValueError):
                 self.agent.upload_translated(self.doc_id)
             put.assert_not_called()
+    async def test_failed_selected_page_loads_neighbors_only_for_repair(self):
+        self.continue_second.set()
+        self.fail_second = True
+        async def failed(blocks, **kwargs):
+            return [TranslatedBlock(source_id=b.source_id, page=b.page, type=b.type,
+                source_text=b.text, translated_text='[翻译失败: simulated]', translate=True) for b in blocks]
+        self.agent.structured.translate_page_units = failed
+        self.agent.page_repair = SimpleNamespace(repair_page=AsyncMock(
+            side_effect=lambda blocks, results, **kwargs: (results, 0)))
+        await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[2]), LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        self.assertEqual([call.kwargs['pages'] for call in self.agent.parser.parse.call_args_list],
+                         [[2], [1, 3]])
+        context = self.agent.page_repair.repair_page.call_args.kwargs
+        self.assertEqual([b.page for b in context['prev_blocks']], [1])
+        self.assertEqual([b.page for b in context['next_blocks']], [3])
+        self.assertEqual({b.page for b in self.agent.get_layout(self.doc_id)}, {2})
+        self.assertEqual({b.page for b in self.agent.get_result(self.doc_id).blocks}, {2})
+
+    async def test_incremental_selection_retains_pages_and_retries_only_selection(self):
+        self.continue_second.set()
+        calls=[]
+        original=self.agent.structured.translate_page_units
+        async def track(blocks, **kwargs):
+            calls.extend(b.page for b in blocks if b.translate)
+            return await original(blocks, **kwargs)
+        self.agent.structured.translate_page_units=track
+        await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        meta=self.agent.get_meta(self.doc_id)
+        self.assertEqual(meta.completed_pages,[1])
+        self.assertEqual(meta.translated_pages,[1])
+        with fitz.open(self.agent.output_pdf_path(self.doc_id)) as doc:
+            original_translation=doc[0].get_pixmap().samples
+        run=self.agent.begin_translation(self.doc_id,TranslateRequest(pages=[2]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        self.assertEqual(meta.completed_pages,[])
+        self.assertEqual(meta.translated_pages,[1])
+        with patch.object(documents,'document_agent',self.agent):
+            self.assertEqual(documents.preview_page(self.doc_id,1,'target',1.0,run).status_code,200)
+            source=documents.preview_page(self.doc_id,3,'source',1.0)
+            target=documents.preview_page(self.doc_id,3,'target',1.0,run)
+            self.assertEqual(source.body,target.body)
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[2]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'),run_id=run)
+        self.assertEqual(calls,[1,2])
+        self.assertEqual(meta.completed_pages,[2])
+        self.assertEqual(meta.translated_pages,[1,2])
+        self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks],[1,2])
+        with fitz.open(self.agent.output_pdf_path(self.doc_id)) as doc:
+            self.assertEqual(original_translation,doc[0].get_pixmap().samples)
+            second_translation=doc[1].get_pixmap().samples
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        self.assertEqual(calls,[1,2,1])
+        with fitz.open(self.agent.output_pdf_path(self.doc_id)) as doc:
+            self.assertEqual(second_translation,doc[1].get_pixmap().samples)
+        with patch('app.agents.orchestrator.get_settings',return_value=self.settings):
+            recovered=DocumentAgent()
+        self.assertEqual(recovered.get_meta(self.doc_id).translated_pages,[1,2])
+
+    async def test_failed_retranslation_keeps_previous_page(self):
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        previous=self.agent.page_pdf_path(self.doc_id,1).read_bytes()
+        run=self.agent.begin_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        with fitz.open(stream=previous,filetype='pdf') as old, fitz.open(self.agent.page_pdf_path(self.doc_id,1)) as current:
+            self.assertEqual(old[0].get_pixmap().samples,current[0].get_pixmap().samples)
+        with patch.object(self.agent.composer,'compose_page',side_effect=ValueError('layout rejected')):
+            with self.assertRaisesRegex(ValueError,'layout rejected'):
+                await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'),run_id=run)
+        self.assertEqual(self.agent.get_meta(self.doc_id).translated_pages,[1])
+        self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages,[])
+        with patch.object(documents,'document_agent',self.agent):
+            self.assertEqual(documents.preview_page(self.doc_id,1,'target',1.0,run).status_code,200)
+
+    async def test_legacy_page_metadata_uses_selection_not_document_length(self):
+        import json
+        await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        index=self.agent._index_path()
+        records=json.loads(index.read_text(encoding='utf-8'))
+        records[0].pop('translated_pages')
+        records[0]['completed_pages']=[1,2,3]
+        index.write_text(json.dumps(records),encoding='utf-8')
+        with patch('app.agents.orchestrator.get_settings',return_value=self.settings):
+            recovered=DocumentAgent()
+        self.assertEqual(recovered.get_meta(self.doc_id).translated_pages,[1])
+        self.assertEqual(recovered.get_meta(self.doc_id).completed_pages,[1])
 
 
 if __name__ == '__main__':

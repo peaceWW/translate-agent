@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_bucket: str = "academic-translate-files"
     s3_region: str = "us-east-1"
+    default_qwen_api_key: str = ""
 
     host: str = "0.0.0.0"
     port: int = 9010

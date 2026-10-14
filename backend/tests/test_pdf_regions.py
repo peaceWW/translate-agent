@@ -160,7 +160,9 @@ class RegionTests(unittest.TestCase):
             self.assertFalse(rotated.translate)
             self.assertTrue(rotated.protected)
             self.assertFalse(b.meta.get('merge_into'))
-            for invalid in ([], [0], [2], [True]):
+            # An empty extraction is a no-op; translation requests reject it separately.
+            self.assertEqual(PDFParserService().parse(source, root/'assets', pages=[]), [])
+            for invalid in ([0], [2], [True]):
                 with self.assertRaises(ValueError):
                     PDFParserService().parse(source, root/'assets', pages=invalid)
 

@@ -6,7 +6,7 @@ import unicodedata
 from collections import Counter
 
 from app.models.schemas import LayoutBlock, TranslatedBlock
-from app.services.document_structure import is_shell_block, restore_toc_numbers
+from app.services.document_structure import is_shell_block, restore_toc_numbers, is_script_symbol
 
 ICON = re.compile(r'\[\[ICON:([^\]]+)\]\]')
 HAN = re.compile(r'[\u3400-\u9fff]')
@@ -21,7 +21,7 @@ def is_literal(text: str) -> bool:
     value = text.strip()
     if not value:
         return True
-    if is_shell_block(value):
+    if is_shell_block(value) or is_script_symbol(value):
         return True
     lines = [line.strip() for line in value.splitlines() if line.strip()]
     def literal(line):
@@ -50,6 +50,13 @@ def translation_issue(source: str, target: str, target_lang: str = 'zh') -> str 
         restore_toc_numbers(source, target)
     except ValueError as exc:
         return str(exc)
+    # Coverage anchors must survive even when a model returns fluent Chinese.
+    # Percentages are language independent; normalize width and whitespace.
+    percent = re.compile(r'(?<![\d.])[+−-]?\d+(?:\.\d+)?\s*%')
+    percentages = lambda text: Counter(re.sub(r'\s+', '', m.group()) for m in percent.finditer(unicodedata.normalize('NFKC', text)))
+    missing = percentages(source) - percentages(target)
+    if missing:
+        return '疑似漏译：缺少关键百分比 ' + ', '.join(missing)
     language = target_lang.strip().lower()
     if language in {'zh', 'zh-cn', 'zh-tw', 'chinese', '中文', '简体中文', '繁体中文'}:
         if re.search(r'[A-Za-z]{2,}', source) and not HAN.search(source) and not HAN.search(target):

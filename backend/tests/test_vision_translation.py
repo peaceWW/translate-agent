@@ -80,7 +80,7 @@ class VisionTranslationUnitTests(unittest.TestCase):
             png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
             results = asyncio.run(agent.translate_page(
                 blocks, png, source_lang="en", target_lang="zh",
-                config=LLMConfig(vision_model="qwen-vl-max"),
+                config=LLMConfig(vision_model="qwen-vl-max", system_prompt="专业措辞精简"),
             ))
 
         by_id = {r.source_id: r for r in results}
@@ -88,6 +88,7 @@ class VisionTranslationUnitTests(unittest.TestCase):
         self.assertTrue(by_id["p1_b1"].qa.get("vision"))
         self.assertIn("√", by_id["p1_b1"].translated_text)
         agent.llm.chat_with_images.assert_awaited()
+        self.assertIn("专业措辞精简", agent.llm.chat_with_images.call_args.kwargs["system_prompt"])
 
     def test_vision_agent_marks_missing_for_fallback(self):
         block = LayoutBlock(

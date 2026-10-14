@@ -52,12 +52,12 @@ class TaskRepository:
     def save_layout(self, doc_id, blocks):
         atomic_json(self.document_dir(doc_id) / 'layout.json', [b.model_dump() for b in blocks])
 
-    def valid_published_pages(self, meta):
+    def valid_published_pages(self, meta, pages=None):
         import fitz
         valid = []
         if not meta.translation_run_id:
             return valid
-        for page in meta.completed_pages:
+        for page in meta.completed_pages if pages is None else pages:
             path = self.document_dir(meta.doc_id) / 'runs' / meta.translation_run_id / f'page-{page}.pdf'
             try:
                 with fitz.open(path) as document:

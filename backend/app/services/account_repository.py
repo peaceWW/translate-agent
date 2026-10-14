@@ -65,8 +65,21 @@ class AccountRepository:
 
     def save_model_config(self, user_id, value):
         with self.engine().begin() as db:
-            db.execute(delete(configs).where(configs.c.user_id == user_id))
-            db.execute(configs.insert().values(user_id=user_id, value=value))
+            db.execute(select(users.c.id).where(users.c.id == user_id).with_for_update()).first()
+            exists = db.execute(select(configs.c.user_id).where(configs.c.user_id == user_id)).first()
+            if exists:
+                db.execute(update(configs).where(configs.c.user_id == user_id).values(value=value))
+            else:
+                db.execute(configs.insert().values(user_id=user_id, value=value))
+
+    def get_or_create_model_config(self, user_id, factory):
+        with self.engine().begin() as db:
+            db.execute(select(users.c.id).where(users.c.id == user_id).with_for_update()).first()
+            value = db.execute(select(configs.c.value).where(configs.c.user_id == user_id)).scalar()
+            if value is None:
+                value = factory()
+                db.execute(configs.insert().values(user_id=user_id, value=value))
+            return value
 
     def list_terms(self, user_id):
         with self.engine().connect() as db:

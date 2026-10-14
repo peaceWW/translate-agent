@@ -77,11 +77,9 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(self.a.post('/api/auth/login',json={'username':'alice','password':'testing-secret-123'}).status_code,200)
 
     def test_personal_model_keys_and_password_not_plaintext(self):
-        # Engine references in the model API are imported separately.
-        with patch('app.api.llm.engine',return_value=self.db):
-            self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,200)
-            self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'****')
-            self.assertEqual(self.b.get('/api/llm/config/raw').json()['api_key'],'')
+        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,200)
+        self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'****')
+        self.assertNotIn('private-a-secret',self.b.get('/api/llm/config/raw').text)
         with self.db.connect() as db:
             self.assertNotIn('testing-secret',db.execute(select(accounts.users.c.password)).scalar())
 
@@ -106,3 +104,32 @@ class PrivacyTests(unittest.TestCase):
         self.assertFalse(b.translate)
         apply_terms([b],{2},[])
         self.assertFalse(b.translate)
+
+    def test_default_models_persist_and_remain_private_after_reconnect(self):
+        defaults = Settings(default_qwen_api_key='test-default-key')
+        with patch('app.services.accounts.get_settings',return_value=defaults), patch('app.api.llm.get_settings',return_value=defaults):
+            a=self.a.get('/api/llm/config').json()
+            b=self.b.get('/api/llm/config').json()
+            self.assertEqual((a['provider'],a['model'],a['vision_model']),('qwen','qwen-plus','qwen-vl-max'))
+            self.assertEqual(a['api_key'],'****')
+            a['model']='personal-model'
+            r=self.a.put('/api/llm/config',json=a)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertNotIn('test-default-key',r.text)
+            self.assertNotIn('test-default-key',self.a.get('/api/llm/config/raw').text)
+            with self.db.connect() as db:
+                rows=list(db.execute(select(accounts.configs.c.value)).scalars())
+            self.assertEqual(len(rows),2)
+            self.assertTrue(all('test-default-key' in row for row in rows))
+            self.db.dispose()  # Reopen from disk, not an in-memory account/config cache.
+            self.assertEqual(self.a.get('/api/llm/config').json()['model'],'personal-model')
+            self.assertEqual(self.b.get('/api/llm/config').json()['model'],b['model'])
+            for field in ('base_url','translation_base_url','vision_base_url'):
+                bad=dict(a);bad[field]='https://untrusted.example/v1'
+                if field=='translation_base_url':bad['translation_model']='other-model'
+                self.assertEqual(self.a.put('/api/llm/config',json=bad).status_code,400)
+            a['api_key']='personal-secret'
+            a['base_url']='https://personal.example/v1'
+            self.assertEqual(self.a.put('/api/llm/config',json=a).status_code,200)
+            self.assertEqual(self.b.get('/api/llm/config').json()['base_url'],accounts.QWEN_URL)
+            self.assertEqual(TestClient(app).get('/api/llm/config').status_code,401)

@@ -4,10 +4,12 @@ import asyncio
 import logging
 from time import perf_counter
 from weakref import WeakKeyDictionary
+from uuid import uuid4
 
 import base64
 import json
 import mimetypes
+import re
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
@@ -15,6 +17,7 @@ from openai import AsyncOpenAI
 
 from app.core.config import get_settings
 from app.models.schemas import LLMConfig
+from app.services.translation_trace import emit
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +102,7 @@ class LLMService:
         return self._clients[key]
 
     async def _request(self, client, **kwargs):
+        request_id = uuid4().hex
         loop = asyncio.get_running_loop()
         if loop not in self._limits:
             self._limits[loop] = asyncio.Semaphore(self.settings.llm_concurrency)
@@ -115,10 +119,12 @@ class LLMService:
             acquired = True
             started = perf_counter()
             outcome = 'failed'
+            emit("model_request", request_id=request_id, model=kwargs.get("model"), messages=kwargs.get("messages"), max_tokens=kwargs.get("max_tokens"))
             try:
                 response = await asyncio.wait_for(client.chat.completions.create(**kwargs),
                     timeout=self.settings.llm_request_budget_seconds)
-                outcome = 'ok'
+                emit("model_response", request_id=request_id, model=kwargs.get("model"), choices=[dict(finish_reason=c.finish_reason, content=c.message.content) for c in getattr(response, "choices", [])])
+                outcome = "ok"
                 return response
             except asyncio.TimeoutError as exc:
                 outcome = 'timeout'
@@ -130,6 +136,7 @@ class LLMService:
             logger.info('model request model=%s queue_seconds=%.3f request_seconds=%.3f outcome=%s',
                 kwargs.get('model'), (started if acquired else finished)-queued,
                 finished-started if acquired else 0, outcome)
+            emit("model_timing", request_id=request_id, model=kwargs.get("model"), outcome=outcome, queue_seconds=round((started if acquired else finished)-queued,3), request_seconds=round(finished-started if acquired else 0,3))
 
     def _build_messages(
         self, model: str, user_prompt: str, system_prompt: Optional[str], default_system: str,
@@ -251,14 +258,43 @@ class LLMService:
         return text
 
     async def test_connection(self, config: Optional[LLMConfig] = None) -> dict:
-        cfg = self.normalize_config(config) if config else self.load_config()
-        try:
-            text = await self.chat(
-                "Reply with exactly: OK",
-                system_prompt="You are a connection test assistant.",
-                temperature=0,
-                config=cfg,
-            )
-            return {"ok": True, "message": text[:200]}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "message": str(exc)}
+        """Check every effective endpoint; exercise image input for vision."""
+        cfg = config or self.load_config()
+        async def check(role, label, effective, vision=False, enabled=True):
+            item = dict(role=role, label=label, model=effective.model,
+                        inherited=role != 'reasoning' and not getattr(cfg, role + '_model', ''),
+                        ok=True, status='passed')
+            if not enabled:
+                return dict(item, status='skipped', message='未启用视觉模型，当前使用文本翻译')
+            effective = effective.model_copy(update={'max_tokens': 256})
+            try:
+                if vision:
+                    from io import BytesIO
+                    from PIL import Image
+                    image = BytesIO()
+                    Image.new('RGB', (32, 32), (255, 0, 0)).save(image, format='PNG')
+                    answer = await self.chat_with_images(
+                        'What color is the square? Reply with one English color word.',
+                        [image.getvalue()], config=effective,
+                        system_prompt='Identify the color from the supplied image.')
+                    if not re.search(r'\bred\b', answer, re.I):
+                        raise ValueError('接口已响应，但图像识别校验未通过（应识别为红色）')
+                else:
+                    await self.chat('Translate to Chinese: Connection successful.', config=effective,
+                                    system_prompt='Return only the translation.', temperature=0)
+                return dict(item, message='图像输入及识别通过' if vision else '文本请求通过')
+            except Exception as exc:
+                message = str(exc)
+                for key in (cfg.api_key, cfg.translation_api_key, cfg.vision_api_key):
+                    if key:
+                        message = message.replace(key, '****')
+                return dict(item, ok=False, status='failed', message=message[:500])
+        checks = await asyncio.gather(
+            check('reasoning', '推理模型', cfg),
+            check('translation', '翻译专用模型', cfg.effective_translation_config()),
+            check('vision', '视觉翻译模型', cfg.effective_vision_config(), vision=True,
+                  enabled=cfg.has_vision_model()),
+        )
+        ok = all(item['ok'] for item in checks)
+        return {'ok': ok, 'message': '已配置模型的连接检查通过' if ok else '部分模型检查失败，请查看各项结果',
+                'checks': checks}

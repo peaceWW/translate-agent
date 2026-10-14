@@ -107,6 +107,7 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
     async def test_recovery_keeps_only_durable_readable_published_pages(self):
         self.meta.status = 'translating'
         self.meta.completed_pages = [1, 2]
+        self.meta.translated_pages = [1, 2]
         self.meta.oss_upload_status = 'uploading'
         self.agent.page_pdf_path('doc', 2).write_bytes(b'corrupt')
         self.agent._save_index()
@@ -114,6 +115,7 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
         restored = self.agent.get_meta('doc')
         self.assertEqual(restored.status, 'failed')
         self.assertEqual(restored.completed_pages, [1])
+        self.assertEqual(restored.translated_pages, [1])
         self.assertFalse(restored.output_ready)
         self.assertEqual(restored.oss_upload_status, 'failed')
         self.assertEqual(self.agent.get_result('doc').status, 'failed')
