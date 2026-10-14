@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-flash"
-    llm_max_tokens: int = 4096
+    llm_max_tokens: int = 16384
     page_concurrency: int = Field(default=2, ge=1, le=3)
     llm_concurrency: int = Field(default=3, ge=1, le=12)
     llm_timeout_seconds: float = Field(default=120, gt=0)

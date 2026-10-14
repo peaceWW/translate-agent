@@ -6,7 +6,7 @@ const defaultConfig: LLMConfig = {
   model: 'deepseek-flash',
   api_key: '',
   base_url: 'https://api.deepseek.com/v1',
-  max_tokens: 4096,
+  max_tokens: 16384,
   system_prompt:
     '你是一位专业的学术论文翻译助手。请准确翻译学术内容，严格保留公式、数字、单位、引用编号、图表编号与专有名词。',
   translation_model: 'deepseek-flash',

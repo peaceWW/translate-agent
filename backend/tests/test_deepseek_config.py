@@ -22,13 +22,16 @@ class DeepseekConfigTests(unittest.TestCase):
         for prefix in ("", "translation_", "vision_"):
             self.assertEqual(getattr(cfg, prefix + "model"), "deepseek-flash")
             self.assertEqual(getattr(cfg, prefix + "api_key"), "test-fixed-key")
+        self.assertEqual(cfg.max_tokens, 16384)
         self.assertTrue(cfg.has_vision_model())
+        cfg.max_tokens = 4096
         cfg.model = "tampered"
         cfg.api_key = "tampered"
         cfg.base_url = "https://example.org"
         cfg.translation_api_key = "tampered"
         cfg.vision_base_url = "https://example.org"
         saved = self.service.save_config(cfg)
+        self.assertEqual(saved.max_tokens, 16384)
         self.assertEqual(saved.model, "deepseek-flash")
         self.assertEqual(saved.api_key, "test-fixed-key")
         self.assertEqual(saved.translation_api_key, "test-fixed-key")

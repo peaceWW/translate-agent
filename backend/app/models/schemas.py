@@ -83,7 +83,7 @@ class LLMConfig(BaseModel):
     model: str = "deepseek-flash"
     api_key: str = ""
     base_url: str = "https://api.deepseek.com/v1"
-    max_tokens: int = 4096
+    max_tokens: int = 16384
     system_prompt: str = (
         "你是一位专业的学术论文翻译助手。请准确翻译学术内容，"
         "严格保留公式、数字、单位、引用编号、图表编号与专有名词。"
