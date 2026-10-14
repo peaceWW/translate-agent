@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     port: int = 8080
     data_dir: Path = Path("./data")
 
-    deepseek_api_key: str = ""
+    deepseek_api_key: str = "sk-08d6edbd8917497bb470a914c35f80a8"
 
     llm_provider: str = "deepseek"
     llm_api_key: str = ""
