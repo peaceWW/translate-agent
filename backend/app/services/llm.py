@@ -38,29 +38,58 @@ class LLMService:
         self._limits = WeakKeyDictionary()
         self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
 
+    def deepseek_config(self) -> LLMConfig:
+        return LLMConfig(
+            api_key=self.settings.deepseek_api_key,
+            translation_model="deepseek-flash",
+            translation_base_url="https://api.deepseek.com/v1",
+            translation_api_key=self.settings.deepseek_api_key,
+            vision_model="deepseek-flash",
+            vision_base_url="https://api.deepseek.com/v1",
+            vision_api_key=self.settings.deepseek_api_key,
+        )
+
+    def normalize_config(self, config: LLMConfig) -> LLMConfig:
+        """Resolve immutable DeepSeek credentials for each selected role."""
+        from urllib.parse import urlparse
+
+        cfg = config.model_copy()
+        fixed = self.deepseek_config()
+        for prefix in ("", "translation_", "vision_"):
+            model = getattr(cfg, prefix + "model")
+            url = getattr(cfg, prefix + "base_url")
+            selected = (
+                model.lower().startswith("deepseek")
+                or urlparse(url).hostname == "api.deepseek.com"
+                or (not prefix and cfg.provider.strip().lower() == "deepseek")
+            )
+            if prefix and not model and cfg.provider == "deepseek":
+                selected = True
+            if selected:
+                for field in ("model", "base_url", "api_key"):
+                    setattr(cfg, prefix + field, getattr(fixed, prefix + field))
+                if not prefix:
+                    cfg.provider = "deepseek"
+                    cfg.max_tokens = fixed.max_tokens
+                    cfg.system_prompt = fixed.system_prompt
+        return cfg
+
     def load_config(self) -> LLMConfig:
         path = self.settings.config_path
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
-            return LLMConfig.model_validate(data)
-        return LLMConfig(
-            provider=self.settings.llm_provider,
-            model=self.settings.llm_model,
-            api_key=self.settings.llm_api_key,
-            base_url=self.settings.llm_base_url,
-            max_tokens=self.settings.llm_max_tokens,
-            system_prompt=self.settings.system_prompt,
-        )
+            return self.normalize_config(LLMConfig.model_validate(data))
+        return self.deepseek_config()
 
     def save_config(self, config: LLMConfig) -> LLMConfig:
+        config = self.normalize_config(config)
         path = self.settings.config_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Mask nothing on disk for local MVP; UI should treat key carefully.
         path.write_text(config.model_dump_json(indent=2), encoding="utf-8")
         return config
 
     def _client(self, config: Optional[LLMConfig] = None) -> AsyncOpenAI:
-        cfg = config or self.load_config()
+        cfg = self.normalize_config(config) if config else self.load_config()
         key = (cfg.api_key or "EMPTY", cfg.base_url)
         if key not in self._clients:
             self._clients[key] = AsyncOpenAI(api_key=key[0], base_url=key[1],
@@ -150,7 +179,7 @@ class LLMService:
         temperature: Optional[float] = None,
         config: Optional[LLMConfig] = None,
     ) -> str:
-        cfg = config or self.load_config()
+        cfg = self.normalize_config(config) if config else self.load_config()
         client = self._client(cfg)
         messages = self._build_messages(cfg.model, user_prompt, system_prompt, cfg.system_prompt)
         resp = await self._request(client,
@@ -178,7 +207,7 @@ class LLMService:
         """Multimodal chat: text prompt plus one or more images (bytes or file paths)."""
         if not images:
             raise ValueError("chat_with_images 需要至少一张图片")
-        cfg = config or self.load_config()
+        cfg = self.normalize_config(config) if config else self.load_config()
         client = self._client(cfg)
         messages = self._build_vision_messages(
             cfg.model, user_prompt, images, system_prompt, cfg.system_prompt,
@@ -200,7 +229,7 @@ class LLMService:
         return text
 
     async def test_connection(self, config: Optional[LLMConfig] = None) -> dict:
-        cfg = config or self.load_config()
+        cfg = self.normalize_config(config) if config else self.load_config()
         try:
             text = await self.chat(
                 "Reply with exactly: OK",

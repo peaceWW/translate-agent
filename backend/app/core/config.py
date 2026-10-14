@@ -12,10 +12,12 @@ class Settings(BaseSettings):
     port: int = 8080
     data_dir: Path = Path("./data")
 
+    deepseek_api_key: str = ""
+
     llm_provider: str = "deepseek"
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
-    llm_model: str = "deepseek-chat"
+    llm_model: str = "deepseek-flash"
     llm_max_tokens: int = 4096
     page_concurrency: int = Field(default=2, ge=1, le=3)
     llm_concurrency: int = Field(default=3, ge=1, le=12)

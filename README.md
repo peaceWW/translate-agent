@@ -278,3 +278,8 @@ npm run build
 ## License
 
 MIT
+
+
+### 默认模型配置
+
+默认使用只读 DeepSeek 预设，推理、文本翻译和视觉均为 `deepseek-flash`，地址为 `https://api.deepseek.com/v1`。在 `backend/.env` 中配置 `DEEPSEEK_API_KEY`；此文件不提交到 Git。设置页面可切换其他模型并编辑配置，切回 DeepSeek 会恢复固定预设。后端会将 DeepSeek 配置归一化，配置接口不会返回明文 Key。

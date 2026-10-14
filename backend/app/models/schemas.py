@@ -80,7 +80,7 @@ class TranslateRequest(BaseModel):
 
 class LLMConfig(BaseModel):
     provider: str = "deepseek"
-    model: str = "deepseek-chat"
+    model: str = "deepseek-flash"
     api_key: str = ""
     base_url: str = "https://api.deepseek.com/v1"
     max_tokens: int = 4096
@@ -130,7 +130,7 @@ class LLMConfig(BaseModel):
     def has_vision_model(self) -> bool:
         """True when a dedicated vision model is configured or the main model looks multimodal."""
         name = (self.vision_model or self.model or "").lower()
-        markers = ("vl", "vision", "gpt-4o", "gpt-4.1", "gemini", "claude-3", "claude-4", "qwen2.5-vl")
+        markers = ("deepseek-flash", "vl", "vision", "gpt-4o", "gpt-4.1", "gemini", "claude-3", "claude-4", "qwen2.5-vl")
         return bool(self.vision_model) or any(m in name for m in markers)
 
 

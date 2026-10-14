@@ -3,24 +3,24 @@ import { api, type LLMConfig } from '../api'
 
 const defaultConfig: LLMConfig = {
   provider: 'deepseek',
-  model: 'deepseek-chat',
+  model: 'deepseek-flash',
   api_key: '',
   base_url: 'https://api.deepseek.com/v1',
   max_tokens: 4096,
   system_prompt:
     '你是一位专业的学术论文翻译助手。请准确翻译学术内容，严格保留公式、数字、单位、引用编号、图表编号与专有名词。',
-  translation_model: '',
-  translation_base_url: '',
+  translation_model: 'deepseek-flash',
+  translation_base_url: 'https://api.deepseek.com/v1',
   translation_api_key: '',
   body_font: 'yahei',
-  vision_model: '',
-  vision_base_url: '',
+  vision_model: 'deepseek-flash',
+  vision_base_url: 'https://api.deepseek.com/v1',
   vision_api_key: '',
   vision_scale: 2,
 }
 
 const presets = [
-  { label: 'DeepSeek', provider: 'deepseek', model: 'deepseek-chat', base_url: 'https://api.deepseek.com/v1' },
+  { label: 'DeepSeek', provider: 'deepseek', model: 'deepseek-flash', base_url: 'https://api.deepseek.com/v1' },
   { label: '智谱 GLM-4', provider: 'zhipu', model: 'glm-4-plus', base_url: 'https://open.bigmodel.cn/api/paas/v4' },
   { label: 'Kimi (Moonshot)', provider: 'moonshot', model: 'moonshot-v1-8k', base_url: 'https://api.moonshot.cn/v1' },
   { label: '通义千问', provider: 'qwen', model: 'qwen-plus', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
@@ -30,12 +30,13 @@ const presets = [
 const translationPresets = [
   { label: '与推理模型相同', translation_model: '', translation_base_url: '' },
   { label: '通义千问 MT', translation_model: 'qwen-mt-plus', translation_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
-  { label: 'DeepSeek', translation_model: 'deepseek-chat', translation_base_url: 'https://api.deepseek.com/v1' },
+  { label: 'DeepSeek', translation_model: 'deepseek-flash', translation_base_url: 'https://api.deepseek.com/v1' },
   { label: '智谱 GLM-4', translation_model: 'glm-4-plus', translation_base_url: 'https://open.bigmodel.cn/api/paas/v4' },
   { label: 'Kimi', translation_model: 'moonshot-v1-8k', translation_base_url: 'https://api.moonshot.cn/v1' },
 ]
 
 const visionPresets = [
+  { label: 'DeepSeek', vision_model: 'deepseek-flash', vision_base_url: 'https://api.deepseek.com/v1' },
   { label: '与推理模型相同', vision_model: '', vision_base_url: '' },
   { label: '通义千问 VL', vision_model: 'qwen-vl-max', vision_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
   { label: 'GPT-4o', vision_model: 'gpt-4o', vision_base_url: 'https://api.openai.com/v1' },
@@ -44,11 +45,16 @@ const visionPresets = [
 
 export default function ModelsPage() {
   const [config, setConfig] = useState<LLMConfig>(defaultConfig)
+  const [deepseek, setDeepseek] = useState<LLMConfig>(defaultConfig)
+  const locked = config.provider.trim().toLowerCase() === 'deepseek'
+  const translationLocked = config.translation_model.toLowerCase().startsWith('deepseek')
+  const visionLocked = (config.vision_model ?? '').toLowerCase().startsWith('deepseek')
   const [message, setMessage] = useState('')
   const [ok, setOk] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    void api.getDeepseekPreset().then(setDeepseek).catch(() => {})
     void api
       .getLLMConfig()
       .then(setConfig)
@@ -97,6 +103,7 @@ export default function ModelsPage() {
 
       <div className="config-card card">
         <div className="strict-note"><strong>学术严谨模式 · 固定启用</strong><p>忠实翻译，不增删论点；保留数字、公式、单位和引用。采样参数由系统固定，任务启动后锁定模型。</p></div>
+        <p className="muted">DeepSeek 为默认只读预设，推理、文本和视觉均使用 deepseek-flash。可选择其他模型并编辑配置。</p>
         <label>快捷预设</label>
         <div className="preset-row">
           {presets.map((p) => (
@@ -104,8 +111,11 @@ export default function ModelsPage() {
               key={p.label}
               className="btn ghost"
               onClick={() =>
-                setConfig((c) => ({
+                setConfig((c) => p.provider === 'deepseek' ? { ...deepseek, body_font: c.body_font, vision_scale: c.vision_scale } : ({
                   ...c,
+                  api_key: c.provider === p.provider ? c.api_key : '',
+                  translation_model: '', translation_base_url: '', translation_api_key: '',
+                  vision_model: '', vision_base_url: '', vision_api_key: '',
                   provider: p.provider,
                   model: p.model,
                   base_url: p.base_url,
@@ -120,21 +130,21 @@ export default function ModelsPage() {
         <div className="form-grid">
           <label>
             Provider
-            <input value={config.provider} onChange={(e) => setConfig({ ...config, provider: e.target.value })} />
+            <input readOnly={locked} value={config.provider} onChange={(e) => setConfig({ ...config, provider: e.target.value })} />
           </label>
           <label>
             Model
-            <input value={config.model} onChange={(e) => setConfig({ ...config, model: e.target.value })} />
+            <input readOnly={locked} value={config.model} onChange={(e) => setConfig({ ...config, model: e.target.value })} />
           </label>
           <label className="full">
             API Base URL
-            <input value={config.base_url} onChange={(e) => setConfig({ ...config, base_url: e.target.value })} />
+            <input readOnly={locked} value={config.base_url} onChange={(e) => setConfig({ ...config, base_url: e.target.value })} />
           </label>
           <label className="full">
             API Key
             <input
               type="password"
-              value={config.api_key}
+              readOnly={locked} value={config.api_key}
               onChange={(e) => setConfig({ ...config, api_key: e.target.value })}
               placeholder="sk-..."
             />
@@ -143,7 +153,7 @@ export default function ModelsPage() {
             Max Tokens
             <input
               type="number"
-              value={config.max_tokens}
+              readOnly={locked} value={config.max_tokens}
               onChange={(e) => setConfig({ ...config, max_tokens: Number(e.target.value) })}
             />
           </label>
@@ -151,7 +161,7 @@ export default function ModelsPage() {
             补充领域说明（不覆盖学术翻译规则）
             <textarea
               rows={5}
-              value={config.system_prompt}
+              readOnly={locked} value={config.system_prompt}
               onChange={(e) => setConfig({ ...config, system_prompt: e.target.value })}
             />
           </label>
@@ -173,6 +183,7 @@ export default function ModelsPage() {
                     ...c,
                     translation_model: p.translation_model,
                     translation_base_url: p.translation_base_url,
+                    translation_api_key: p.translation_model.startsWith('deepseek') ? deepseek.translation_api_key : '',
                   }))
                 }
               >
@@ -184,7 +195,7 @@ export default function ModelsPage() {
             <label>
               翻译模型名称
               <input
-                value={config.translation_model}
+                readOnly={translationLocked} value={config.translation_model}
                 onChange={(e) => setConfig({ ...config, translation_model: e.target.value })}
                 placeholder="留空则使用推理模型"
               />
@@ -192,7 +203,7 @@ export default function ModelsPage() {
             <label>
               翻译模型 API Base URL
               <input
-                value={config.translation_base_url}
+                readOnly={translationLocked} value={config.translation_base_url}
                 onChange={(e) => setConfig({ ...config, translation_base_url: e.target.value })}
                 placeholder="留空则使用推理模型地址"
               />
@@ -201,7 +212,7 @@ export default function ModelsPage() {
               翻译模型 API Key
               <input
                 type="password"
-                value={config.translation_api_key}
+                readOnly={translationLocked} value={config.translation_api_key}
                 onChange={(e) => setConfig({ ...config, translation_api_key: e.target.value })}
                 placeholder="留空则使用推理模型 Key"
               />
@@ -225,6 +236,7 @@ export default function ModelsPage() {
                     ...c,
                     vision_model: p.vision_model,
                     vision_base_url: p.vision_base_url,
+                    vision_api_key: p.vision_model.startsWith('deepseek') ? deepseek.vision_api_key : '',
                   }))
                 }
               >
@@ -236,7 +248,7 @@ export default function ModelsPage() {
             <label>
               视觉模型名称
               <input
-                value={config.vision_model ?? ''}
+                readOnly={visionLocked} value={config.vision_model ?? ''}
                 onChange={(e) => setConfig({ ...config, vision_model: e.target.value })}
                 placeholder="如 qwen-vl-max，留空则按主模型名猜测"
               />
@@ -244,7 +256,7 @@ export default function ModelsPage() {
             <label>
               视觉模型 API Base URL
               <input
-                value={config.vision_base_url ?? ''}
+                readOnly={visionLocked} value={config.vision_base_url ?? ''}
                 onChange={(e) => setConfig({ ...config, vision_base_url: e.target.value })}
                 placeholder="留空则使用推理模型地址"
               />
@@ -253,7 +265,7 @@ export default function ModelsPage() {
               视觉模型 API Key
               <input
                 type="password"
-                value={config.vision_api_key ?? ''}
+                readOnly={visionLocked} value={config.vision_api_key ?? ''}
                 onChange={(e) => setConfig({ ...config, vision_api_key: e.target.value })}
                 placeholder="留空则使用推理模型 Key"
               />

@@ -122,6 +122,7 @@ export const api = {
 
   getPublicConfig: () => request<LLMConfig>('/api/llm/config'),
 
+  getDeepseekPreset: () => request<LLMConfig>('/api/llm/preset/deepseek'),
   getLLMConfig: () => request<LLMConfig>('/api/llm/config/raw'),
 
   saveLLMConfig: (config: LLMConfig) =>

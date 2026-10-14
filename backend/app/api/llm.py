@@ -9,23 +9,23 @@ router = APIRouter(prefix="/api/llm", tags=["llm"])
 service = LLMService()
 
 
-@router.get("/config")
-async def get_config() -> LLMConfig:
-    cfg = service.load_config()
-    masked = cfg.model_copy()
-    if masked.api_key:
-        masked.api_key = (
-            masked.api_key[:4] + "****" + masked.api_key[-4:]
-            if len(masked.api_key) > 8
-            else "****"
-        )
+def mask_config(config: LLMConfig) -> LLMConfig:
+    masked = config.model_copy()
+    for field in ("api_key", "translation_api_key", "vision_api_key"):
+        if getattr(masked, field):
+            setattr(masked, field, "****")
     return masked
 
 
+@router.get("/preset/deepseek")
+async def get_deepseek_preset() -> LLMConfig:
+    return mask_config(service.deepseek_config())
+
+
+@router.get("/config")
 @router.get("/config/raw")
-async def get_config_raw() -> LLMConfig:
-    """Full config for editing form (local trusted environment)."""
-    return service.load_config()
+async def get_config() -> LLMConfig:
+    return mask_config(service.load_config())
 
 
 @router.put("/config")
@@ -37,7 +37,7 @@ async def save_config(config: LLMConfig) -> LLMConfig:
         config.translation_api_key = current.translation_api_key
     if "****" in (config.vision_api_key or ""):
         config.vision_api_key = current.vision_api_key
-    return service.save_config(config)
+    return mask_config(service.save_config(config))
 
 
 @router.post("/test")
