@@ -10,11 +10,33 @@ setup_logging()
 
 settings = get_settings()
 
+from contextlib import asynccontextmanager
+from app.services.task_repository import WorkspaceLease, DocumentBusy
+
+
+@asynccontextmanager
+async def lifespan(app):
+    lease = WorkspaceLease(settings.data_dir)
+    lease.acquire()
+    try:
+        # Reload only after gaining the writer lease, then reconcile interrupted work.
+        documents.document_agent.startup()
+        yield
+    finally:
+        lease.release()
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="AcademicTranslate Agent",
     description="版面保真 + 内容保真的专业学术论文翻译智能体",
     version="0.1.0",
 )
+
+@app.exception_handler(DocumentBusy)
+async def document_busy(request, exc):
+    return JSONResponse({'detail': str(exc)}, status_code=409)
+
 
 # Same-origin session cookies protect previews/downloads as well as JSON APIs.
 from fastapi import Request

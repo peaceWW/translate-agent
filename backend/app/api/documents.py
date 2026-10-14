@@ -12,12 +12,13 @@ from pydantic import BaseModel
 
 from app.agents.orchestrator import document_agent
 from app.services.pdf_runtime import serialized_pdf
+from app.services.task_repository import DocumentBusy
 from app.services.pdf_composer import LAYOUT_VERSION
 from app.models.schemas import ChatRequest, TranslateRequest
 
-from app.services.accounts import (document_access, current_user, require_owner, engine,
-                                   owned, user_config, term_snapshot)
-from sqlalchemy import select, delete
+from app.api.auth import document_access, current_user, require_owner
+from app.services.accounts import engine, user_config, term_snapshot
+from app.services.account_repository import AccountRepository
 router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(document_access)])
 
 
@@ -28,12 +29,14 @@ async def upload_document(request: Request, file: UploadFile = File(...)):
     content = await file.read()
     if len(content) > 100 * 1024 * 1024:
         raise HTTPException(400, "文件不能超过 100MB")
-    meta = await document_agent.save_upload(file.filename, content, current_user(request)['id'])
+    try:
+        meta = await document_agent.save_upload(file.filename, content, current_user(request)['id'])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if document_agent.object_files.enabled:
         return meta
     try:
-        with engine().begin() as db:
-            db.execute(owned.insert().values(doc_id=meta.doc_id, user_id=current_user(request)['id']))
+        AccountRepository(engine).add_owner(meta.doc_id, current_user(request)['id'])
     except Exception:
         document_agent.delete_doc(meta.doc_id)
         raise
@@ -42,8 +45,7 @@ async def upload_document(request: Request, file: UploadFile = File(...)):
 
 @router.get("")
 async def list_documents(request: Request):
-    with engine().connect() as db:
-        ids = set(db.execute(select(owned.c.doc_id).where(owned.c.user_id==current_user(request)['id'])).scalars())
+    ids = AccountRepository(engine).document_ids(current_user(request)['id'])
     return [m for m in document_agent.list_docs() if m.doc_id in ids]
 
 
@@ -64,8 +66,7 @@ async def delete_document(doc_id: str):
     if meta.status in {'queued','parsing','annotating','translating','qa','composing'}:
         raise HTTPException(409, '翻译正在运行，请完成后删除')
     await asyncio.to_thread(document_agent.delete_doc, doc_id)
-    with engine().begin() as db:
-        db.execute(delete(owned).where(owned.c.doc_id==doc_id))
+    AccountRepository(engine).forget_owner(doc_id)
     return {"ok": True, "doc_id": doc_id}
 
 
@@ -74,8 +75,7 @@ async def get_progress(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
-    path = document_agent._doc_dir(doc_id) / 'result.json'
-    revision = str(path.stat().st_mtime_ns) if path.exists() else '0'
+    revision = document_agent.result_revision(doc_id)
     return {"meta": meta, "revision": f"{meta.translation_run_id}:{meta.status}:{revision}"}
 
 
@@ -92,6 +92,8 @@ async def translate_document(doc_id: str, req: TranslateRequest, background_task
 
     try:
         run_id = document_agent.begin_translation(doc_id, req, config)
+    except DocumentBusy:
+        raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -104,6 +106,16 @@ async def translate_document(doc_id: str, req: TranslateRequest, background_task
 
     background_tasks.add_task(_run)
     return meta
+
+
+@router.post("/{doc_id}/upload-translated")
+async def upload_translated(doc_id: str):
+    if not document_agent.get_meta(doc_id):
+        raise HTTPException(404, "文档不存在")
+    try:
+        return await document_agent.upload_translated_async(doc_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/{doc_id}/layout")
@@ -184,23 +196,13 @@ def rebuild_layout(doc_id: str):
         raise HTTPException(404, "文档不存在")
     if meta.status != "completed":
         raise HTTPException(409, "请等待翻译完成后再重排")
-    meta.status = "composing"
-    meta.completed_pages = []
-    meta.output_ready = False
-    document_agent._save_index()
     try:
         return document_agent.rebuild_layout(doc_id)
-    except Exception as exc:
-        result = document_agent.get_result(doc_id)
-        if result:
-            result.output_pdf = None
-            result.layout_report = {"version": LAYOUT_VERSION, "status": "failed", "details": [str(exc)]}
-            (document_agent._doc_dir(doc_id) / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        meta.message = f"重排失败：{exc}"
+    except DocumentBusy:
+        raise
+    except ValueError as exc:
         raise HTTPException(422, f"重排未通过检查：{exc}") from exc
-    finally:
-        meta.status = "completed"
-        document_agent._save_index()
+
 
 
 @lru_cache(maxsize=24)
@@ -226,7 +228,9 @@ def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"
     else:
         if run_id and run_id != meta.translation_run_id:
             raise HTTPException(409, "翻译任务已更新，请刷新页面")
-        if meta.status == "completed" and meta.output_ready:
+        if meta.selected_pages and page_number not in meta.selected_pages:
+            path = document_agent.source_pdf_path(doc_id)
+        elif meta.status == "completed" and meta.output_ready:
             path = document_agent.output_pdf_path(doc_id)
             if document_agent.object_files.enabled:
                 path = document_agent.object_files.materialize(doc_id, path, 'translated')

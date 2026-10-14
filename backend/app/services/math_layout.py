@@ -254,8 +254,7 @@ def translated_html(
         return html, prose, fitz.Archive()
 
     if terms:
-        # Lazy import avoids cycle with layout_strategy → math_layout helpers.
-        from app.services.layout_strategy import format_terms_html
+        from app.services.terms_layout import format_terms_html
         html, prose = format_terms_html(text)
         return html, prose, fitz.Archive()
 

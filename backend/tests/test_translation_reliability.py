@@ -17,7 +17,7 @@ class TranslationReliabilityTests(unittest.TestCase):
         create = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop', message=SimpleNamespace(content='译文'))]))
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         with patch.object(service, '_client', return_value=client):
-            result = asyncio.run(service.chat('text', config=LLMConfig(model='snapshot-model'), temperature=1))
+            result = asyncio.run(service.chat('text', config=LLMConfig(model='snapshot-model', provider='custom', base_url='http://mock'), temperature=1))
         self.assertEqual(result, '译文')
         self.assertEqual(create.call_args.kwargs['temperature'], 0)
         self.assertEqual(create.call_args.kwargs['model'], 'snapshot-model')

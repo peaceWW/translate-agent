@@ -94,7 +94,12 @@ export default function ModelsPage() {
 
   return (
     <div className="page">
-      <header className="page-header">
+      <label className="form-field">翻译方式
+          <select value={config.translation_mode || 'auto'} onChange={e => setConfig({ ...config, translation_mode: e.target.value as 'auto' | 'text' | 'vision' })}>
+            <option value="auto">自动判断（兼容原配置）</option><option value="text">仅文本翻译</option><option value="vision">页面图像翻译（需模型支持）</option>
+          </select>
+        </label>
+        <header className="page-header">
         <div>
           <h1>模型配置</h1>
           <p className="muted">支持 DeepSeek、智谱 GLM、Kimi、通义千问等国产模型，及任意 OpenAI 兼容接口</p>

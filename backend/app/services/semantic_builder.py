@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from app.models.schemas import BlockType, LayoutBlock
 from app.services.math_layout import visible_prose
+from app.services.pdf_regions import regions_allow_merge
 from app.services.protection import (
     CITATION_PATTERN,
     DATE_PATTERN,
@@ -273,7 +274,7 @@ def _find_same_column_merge(
 
 
 def _should_merge(block: LayoutBlock, cont: LayoutBlock, scrap: LayoutBlock | None) -> bool:
-    if cont.meta.get('paragraph_break_before') == 'indent':
+    if not regions_allow_merge(block, cont):
         return False
     if not _ends_incomplete(block.text) and not _ends_orphan_math(block.text):
         return False

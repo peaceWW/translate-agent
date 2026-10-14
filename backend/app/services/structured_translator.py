@@ -1,4 +1,6 @@
 from __future__ import annotations
+import asyncio
+from app.core.config import get_settings
 
 import json
 import re
@@ -190,69 +192,85 @@ class StructuredTranslator:
                     protected_hits=extract_protected_tokens(block.text),
                 )
 
-        for unit in units:
-            primary = next(b for b in page_blocks if b.source_id == unit.primary_source_id)
-            try:
-                translated = await self.translate_unit(
-                    unit,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    config=config,
-                )
-                results_map[unit.primary_source_id] = TranslatedBlock(
-                    source_id=unit.primary_source_id,
-                    page=unit.page,
-                    type=primary.type,
-                    source_text=unit.source_text,  # full merged sentence for QA / symbols
-                    translated_text=translated,
-                    translate=True,
-                    protected_hits=extract_protected_tokens(unit.source_text),
-                    qa={"semantic_unit": unit.unit_id, "absorb": list(unit.absorb_source_ids)},
-                )
-                for absorbed_id in unit.absorb_source_ids:
-                    absorbed = next(b for b in page_blocks if b.source_id == absorbed_id)
-                    results_map[absorbed_id] = TranslatedBlock(
-                        source_id=absorbed_id,
-                        page=absorbed.page,
-                        type=absorbed.type,
-                        source_text=absorbed.text,
-                        translated_text=ABSORB_MARKER.format(primary=unit.primary_source_id),
-                        translate=True,
-                        protected_hits=[],
-                        qa={"merged_into": unit.primary_source_id},
+        semaphore = asyncio.Semaphore(get_settings().semantic_concurrency)
+        async def translate_one(unit):
+            results_map = {}
+            async with semaphore:
+                primary = next(b for b in page_blocks if b.source_id == unit.primary_source_id)
+                try:
+                    translated = await self.translate_unit(
+                        unit,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        config=config,
                     )
-            except Exception:
-                # Fall back to classic per-member translation (skip locked formula members).
-                for member_id in unit.member_source_ids:
-                    if member_id in unit.absorb_source_ids:
-                        continue
-                    block = next((b for b in page_blocks if b.source_id == member_id and b.translate), None)
-                    if not block or member_id in results_map:
-                        continue
-                    if translate_block_fn is None:
-                        results_map[member_id] = TranslatedBlock(
-                            source_id=member_id,
-                            page=block.page,
-                            type=block.type,
-                            source_text=block.text,
-                            translated_text="[翻译失败: 结构化翻译失败]",
-                            translate=True,
-                        )
-                    else:
-                        results_map[member_id] = await translate_block_fn(block)
-                for absorbed_id in unit.absorb_source_ids:
-                    if absorbed_id in results_map:
-                        continue
-                    absorbed = next(b for b in page_blocks if b.source_id == absorbed_id)
-                    if translate_block_fn is None:
+                    results_map[unit.primary_source_id] = TranslatedBlock(
+                        source_id=unit.primary_source_id,
+                        page=unit.page,
+                        type=primary.type,
+                        source_text=unit.source_text,  # full merged sentence for QA / symbols
+                        translated_text=translated,
+                        translate=True,
+                        protected_hits=extract_protected_tokens(unit.source_text),
+                        qa={"semantic_unit": unit.unit_id, "absorb": list(unit.absorb_source_ids)},
+                    )
+                    for absorbed_id in unit.absorb_source_ids:
+                        absorbed = next(b for b in page_blocks if b.source_id == absorbed_id)
                         results_map[absorbed_id] = TranslatedBlock(
-                            source_id=absorbed_id, page=absorbed.page, type=absorbed.type,
+                            source_id=absorbed_id,
+                            page=absorbed.page,
+                            type=absorbed.type,
                             source_text=absorbed.text,
-                            translated_text="[翻译失败: 结构化翻译失败]",
+                            translated_text=ABSORB_MARKER.format(primary=unit.primary_source_id),
                             translate=True,
+                            protected_hits=[],
+                            qa={"merged_into": unit.primary_source_id},
                         )
-                    else:
-                        results_map[absorbed_id] = await translate_block_fn(absorbed)
+                except Exception:
+                    # Fall back to classic per-member translation (skip locked formula members).
+                    for member_id in unit.member_source_ids:
+                        if member_id in unit.absorb_source_ids:
+                            continue
+                        block = next((b for b in page_blocks if b.source_id == member_id and b.translate), None)
+                        if not block or member_id in results_map:
+                            continue
+                        if translate_block_fn is None:
+                            results_map[member_id] = TranslatedBlock(
+                                source_id=member_id,
+                                page=block.page,
+                                type=block.type,
+                                source_text=block.text,
+                                translated_text="[翻译失败: 结构化翻译失败]",
+                                translate=True,
+                            )
+                        else:
+                            results_map[member_id] = await translate_block_fn(block)
+                    for absorbed_id in unit.absorb_source_ids:
+                        if absorbed_id in results_map:
+                            continue
+                        absorbed = next(b for b in page_blocks if b.source_id == absorbed_id)
+                        if translate_block_fn is None:
+                            results_map[absorbed_id] = TranslatedBlock(
+                                source_id=absorbed_id, page=absorbed.page, type=absorbed.type,
+                                source_text=absorbed.text,
+                                translated_text="[翻译失败: 结构化翻译失败]",
+                                translate=True,
+                            )
+                        else:
+                            results_map[absorbed_id] = await translate_block_fn(absorbed)
+
+            return results_map
+
+        tasks = [asyncio.create_task(translate_one(unit)) for unit in units]
+        try:
+            unit_results = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for unit_result in unit_results:
+            results_map.update(unit_result)
 
         # Any translate block still missing → fallback
         ordered: list[TranslatedBlock] = []

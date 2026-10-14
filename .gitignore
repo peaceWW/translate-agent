@@ -34,3 +34,24 @@ ci-output/
 /tmp/
 backend/tests/tmp*/
 backend/_t.docx
+
+# Python packaging artifacts
+build/
+*.egg-info/
+
+# Local documentation (kept on disk, never committed)
+/docs/
+
+# User data and developer-local settings
+/data/
+.claude/settings.local.json
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.tsbuildinfo
+/frontend/checks/*.png

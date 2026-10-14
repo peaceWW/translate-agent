@@ -212,11 +212,71 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent.structured.translate_page_units=track
         await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
         self.assertEqual(calls,[1])
+        self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages, [1])
+        self.assertFalse(self.agent.page_pdf_path(self.doc_id, 2).exists())
+        self.assertFalse(self.agent.page_pdf_path(self.doc_id, 3).exists())
         self.assertFalse(self.entered_second.is_set())
         with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, fitz.open(self.agent.output_pdf_path(self.doc_id)) as target:
             self.assertEqual(len(target),3)
             for page in (1,2):
                 self.assertEqual(source[page].get_pixmap().samples,target[page].get_pixmap().samples)
+
+    async def test_unselected_preview_is_source_before_any_translation_completes(self):
+        run = self.agent.begin_translation(self.doc_id, TranslateRequest(pages=[2]), LLMConfig())
+        with patch.object(documents, 'document_agent', self.agent):
+            for status in ('queued', 'translating', 'failed'):
+                self.agent.get_meta(self.doc_id).status = status
+                original = documents.preview_page(self.doc_id, 1, 'source', 1.0)
+                preview = documents.preview_page(self.doc_id, 1, 'target', 1.0, run)
+                self.assertEqual(preview.body, original.body)
+                with self.assertRaises(HTTPException):
+                    documents.preview_page(self.doc_id, 2, 'target', 1.0, run)
+
+    async def test_nonconsecutive_selection_only_composes_selected_pages(self):
+        compose = self.agent.composer.compose_page
+        with patch.object(self.agent.composer, 'compose_page', wraps=compose) as tracked:
+            result = await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[3, 1]),
+                LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
+        self.assertEqual([call.args[2] for call in tracked.call_args_list], [1, 3])
+        self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages, [1, 3])
+        self.assertEqual(result.layout_report['page_count'], 2)
+        self.assertFalse(self.entered_second.is_set())
+        with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, fitz.open(self.agent.output_pdf_path(self.doc_id)) as target:
+            self.assertEqual(len(target), 3)
+            self.assertEqual(source[1].get_pixmap().samples, target[1].get_pixmap().samples)
+            for number in (1, 3):
+                with fitz.open(self.agent.page_pdf_path(self.doc_id, number)) as single:
+                    self.assertEqual(target[number-1].get_pixmap().samples, single[0].get_pixmap().samples)
+
+    async def test_local_output_upload_failure_can_retry_without_translation(self):
+        from unittest.mock import MagicMock
+        self.settings.upload_translated_to_oss = True
+        self.settings.s3_endpoint_url = 'http://oss.test'
+        self.settings.s3_access_key = 'test'
+        self.settings.s3_secret_key = 'test'
+        engine = MagicMock()
+        engine.connect.return_value.__enter__.return_value.execute.return_value.scalar.return_value = 'owner'
+        with patch('app.services.accounts.engine', return_value=engine), patch.object(self.agent.object_files, 'put', side_effect=OSError('offline')):
+            await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]),
+                LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
+        meta = self.agent.get_meta(self.doc_id)
+        self.assertEqual(meta.status, 'completed')
+        self.assertTrue(meta.output_ready)
+        self.assertEqual(meta.oss_upload_status, 'failed')
+        before = self.agent.output_pdf_path(self.doc_id).read_bytes()
+        with patch('app.services.accounts.engine', return_value=engine), patch.object(self.agent.object_files, 'put', return_value={'object_key': 'users/owner/doc/translated.pdf'}) as put:
+            self.agent.upload_translated(self.doc_id)
+        self.assertEqual(meta.oss_upload_status, 'uploaded')
+        self.assertEqual(put.call_args.args[3], before)
+        self.assertEqual(put.call_args.kwargs['kind'], 'translated')
+        self.assertEqual(self.agent.output_pdf_path(self.doc_id).read_bytes(), before)
+
+    async def test_pending_translation_cannot_upload_old_output(self):
+        self.agent.begin_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig())
+        with patch.object(self.agent.object_files, 'put') as put:
+            with self.assertRaises(ValueError):
+                self.agent.upload_translated(self.doc_id)
+            put.assert_not_called()
 
 
 if __name__ == '__main__':

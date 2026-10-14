@@ -26,6 +26,7 @@ from app.services.layout_strategy import (
     is_terms_abbrev_key,
     resolve_compose_plan,
 )
+from app.services.pdf_validation import _check_protected_pixels
 from app.services.pdf_fonts import base_text_css, merge_archives, optimize_pdf_fonts, measured_text_width
 from app.services.pdf_text import (
     font_control_maps,
@@ -34,8 +35,9 @@ from app.services.pdf_text import (
     repair_legacy_prose_scripts,
 )
 from app.services.pdf_artwork import visible_vector_regions
+from app.services.pdf_background import presentation_backgrounds
 
-LAYOUT_VERSION = 26
+LAYOUT_VERSION = 28
 # 正文字号比原文小两磅。同字号下中文全角字形比英文大，减两磅后更容易落进原框。
 BODY_FONT_REDUCE_PT = 0.0
 logger = logging.getLogger(__name__)
@@ -155,33 +157,52 @@ def _assert_image_inventory(source: fitz.Page, target: fitz.Page) -> None:
         raise ValueError('原图对象或位置丢失，已阻止发布译文 PDF')
 
 
-def _check_protected_pixels(source_page, target_page, protected, report, page_number):
-    """Validate the saved artifact, not MuPDF's transient mutated-page render cache."""
-    for ri, rect in enumerate(protected):
-        inset = fitz.Rect(rect.x0 + 1, rect.y0 + 1, rect.x1 - 1, rect.y1 - 1)
-        clip = inset & target_page.rect
-        if clip.is_empty or clip.width < 2 or clip.height < 2:
-            report['protected_regions_checked'] += 1
-            continue
-        a = source_page.get_pixmap(matrix=fitz.Matrix(1,1),clip=clip,alpha=False)
-        b = target_page.get_pixmap(matrix=fitz.Matrix(1,1),clip=clip,alpha=False)
-        if a.samples != b.samples:
-            import numpy as np
-            aa = np.frombuffer(a.samples,dtype=np.uint8).astype(int)
-            bb = np.frombuffer(b.samples,dtype=np.uint8).astype(int)
-            diff_ratio = float(np.mean(np.abs(aa-bb)>12)) if aa.shape == bb.shape else 1.0
-            # Small regions are more sensitive to edge effects; use higher tolerance.
-            area = clip.width * clip.height
-            threshold = 0.05 if area < 2500 else 0.002
-            if aa.shape != bb.shape or diff_ratio > threshold:
-                message = (
-                    f'第 {page_number} 页保护区#{ri} '
-                    f'({rect.x0:.0f},{rect.y0:.0f},{rect.x1:.0f},{rect.y1:.0f}) '
-                    f'差异={diff_ratio:.4f} 阈值={threshold:.4f}'
-                )
-                report.setdefault('pixel_warnings', []).append(message)
-                raise ValueError(message + '：原文保护区发生变化，已阻止发布译文 PDF')
-        report['protected_regions_checked'] += 1
+def _glyph_redaction_rects(line_rects, raw_blocks):
+    """Hit intended glyph interiors, not the overlapping font boxes of next rows.
+
+    A font's bounding box can extend beyond visible ink (especially large titles).
+    Redacting an entire line box therefore also deletes retained neighbouring
+    letters. Use narrow bands through each source glyph's centre, including the
+    separate centres of superscripts/subscripts. Keep gaps between native lines.
+    """
+    bands = {}
+    for raw in raw_blocks:
+        for line in raw.get('lines', []):
+            direction = line.get('dir', (1, 0))
+            if abs(direction[0] - 1) > .035 or abs(direction[1]) > .035:
+                continue
+            box = fitz.Rect(line['bbox'])
+            if box.is_empty:
+                continue
+            # Parser slices contain whole native rows (sometimes several same-row
+            # fragments). A partial intersection with a neighbouring title is not
+            # evidence that the title belongs to this translated block.
+            owners = [fitz.Rect(r) for r in line_rects
+                      if (box & fitz.Rect(r)).width >= box.width * .95
+                      and fitz.Rect(r).y0 - .5 <= (box.y0+box.y1)/2 <= fitz.Rect(r).y1 + .5]
+            if not owners:
+                continue
+            for span in line.get('spans', []):
+                for char in span.get('chars', []):
+                    if not char.get('c', '').strip():
+                        continue
+                    r = fitz.Rect(char['bbox'])
+                    if r.is_empty:
+                        continue
+                    cy = (r.y0 + r.y1) / 2
+                    half = min(.25, r.height / 4)
+                    key = (round(cy-half, 4), round(cy+half, 4))
+                    bands.setdefault(key, []).append((r.x0, r.x1))
+    result = []
+    for (y0, y1), intervals in bands.items():
+        merged = []
+        for x0, x1 in sorted(intervals):
+            if merged and x0 <= merged[-1][1] + .1:
+                merged[-1][1] = max(merged[-1][1], x1)
+            else:
+                merged.append([x0, x1])
+        result.extend(fitz.Rect(x0, y0, x1, y1) for x0, x1 in merged)
+    return result
 
 
 def _is_inline_icon_rect(rect: fitz.Rect, originals: list[LayoutBlock]) -> bool:
@@ -479,14 +500,17 @@ class PDFComposerService:
             page_source.unlink(missing_ok=True)
 
     @serialized_pdf
-    def assemble_pages(self, source_pdf: Path, output_pdf: Path, page_files: list[Path]) -> Path:
-        """Assemble exactly the checked pages already shown in the reader."""
+    def assemble_pages(self, source_pdf: Path, output_pdf: Path, page_files: list[Path | None]) -> Path:
+        """Assemble checked translations; None explicitly preserves an unselected source page."""
         temporary = output_pdf.with_suffix('.building.pdf')
         try:
             with fitz.open(source_pdf) as source, fitz.open() as combined:
                 if len(page_files) != len(source):
                     raise ValueError('页面未全部完成，无法导出全文')
                 for index, path in enumerate(page_files):
+                    if path is None:
+                        combined.insert_pdf(source, from_page=index, to_page=index)
+                        continue
                     with fitz.open(path) as page_doc:
                         if len(page_doc) != 1 or page_doc[0].rect != source[index].rect:
                             raise ValueError(f'第 {index + 1} 页尺寸检查失败')
@@ -514,6 +538,7 @@ class PDFComposerService:
                       retained_blocks=[], details=[], page_count=0, protected_regions_checked=0,
                       pixel_warnings=[], style_warnings=[], layout_decisions=[], block_outcomes=[])
         protected_pages = {}
+        background_pages = {}
         translation_map = {t.source_id: t for t in translated}
         output_pdf.parent.mkdir(parents=True, exist_ok=True)
         temporary = output_pdf.with_suffix('.building.pdf')
@@ -541,9 +566,10 @@ class PDFComposerService:
                     ]
                     number_rects = [fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
                                     for b in originals if b.type.value == 'page_number']
+                    backgrounds, background_art = presentation_backgrounds(source[page_index])
                     image_rects = [
                         r for r in (fitz.Rect(i['bbox']) for i in source[page_index].get_image_info())
-                        if not _is_inline_icon_rect(r, originals)
+                        if not _is_inline_icon_rect(r, originals) and r not in backgrounds
                     ]
                     figure_rects = [
                         fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
@@ -554,6 +580,7 @@ class PDFComposerService:
                             and not b.meta.get('inline_image')
                             and b.type.value in {'figure', 'table'}
                             and not is_terms_abbrev_key(b.text or '')
+                            and fitz.Rect(b.bbox.x0,b.bbox.y0,b.bbox.x1,b.bbox.y1) not in backgrounds
                         )
                     ]
                     vector_rects = _filter_decorative_vectors(
@@ -562,7 +589,7 @@ class PDFComposerService:
                     )
                     # Soft LOCK (vectors): used for body flow only — short labels /
                     # terms keys ignore them so decorative rules don't retain AB/RA.
-                    hard_locks = list(formula_rects) + image_rects + figure_rects + number_rects
+                    hard_locks = list(formula_rects) + image_rects + figure_rects + number_rects + background_art
                     soft_locks = [r for r in vector_rects if r not in hard_locks]
                     # Pixel QA still watches formulas + images + figures (not thin rules).
                     protected = list(formula_rects) + image_rects + figure_rects + number_rects
@@ -1121,22 +1148,21 @@ class PDFComposerService:
                                 self._retain(report, block, '避让保护区后无法容纳译文，已保留原文')
                                 continue
                         safe.append((block, adjusted, html, css, floor, line_rects, archive, floating))
-                    for safe_block,_,_,_,_,line_rects,_,_ in safe:
-                        for line_rect in line_rects:
-                            # Delete through the middle of the intended glyph row.
-                            # Full-height rectangles can intersect the ascenders of
-                            # the next retained row in tightly spaced directories.
-                            removal = line_rect
-                            if resolve_compose_plan(safe_block).toc:
-                                middle = (line_rect.y0 + line_rect.y1) / 2
-                                removal = fitz.Rect(line_rect.x0, middle-.25,
-                                                    line_rect.x1, middle+.25)
+                    raw_glyphs = source[page_index].get_text(
+                        'rawdict', flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']
+                    verified_safe = []
+                    for item in safe:
+                        safe_block,_,_,_,_,line_rects,_,_ = item
+                        source_rects = [*line_rects, *absorb_redacts.get(safe_block.source_id, [])]
+                        removals = _glyph_redaction_rects(source_rects, raw_glyphs)
+                        if not removals:
+                            self._retain(report, safe_block, '无法确定原文字形清除范围，已保留原文')
+                            continue
+                        verified_safe.append(item)
+                        for removal in removals:
                             page.add_redact_annot(removal, fill=False, cross_out=False)
+                    safe = verified_safe
                     safe_ids = {item[0].source_id for item in safe}
-                    for target, rectangles in absorb_redacts.items():
-                        if target in safe_ids:
-                            for line_rect in rectangles:
-                                page.add_redact_annot(line_rect, fill=False, cross_out=False)
                     if safe:
                         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
                                               graphics=fitz.PDF_REDACT_LINE_ART_NONE,
@@ -1186,6 +1212,7 @@ class PDFComposerService:
                             'style_code': block.meta.get('style_code'),
                         })
                     protected_pages[page_index] = protected
+                    background_pages[page_index] = (backgrounds, [r for item in safe for r in [item[1], *item[5]]])
                 if report['retained_blocks'] or report.get('pixel_warnings') or report.get('style_warnings'):
                     report['status'] = 'needs_review'
                 if report.get('pixel_warnings'):
@@ -1199,6 +1226,8 @@ class PDFComposerService:
                 for index, (original_page, checked_page) in enumerate(zip(original, checked)):
                     _assert_image_inventory(original_page, checked_page)
                     _check_protected_pixels(original_page, checked_page, protected_pages[index], report, index + 1)
+                    backgrounds, allowed = background_pages[index]
+                    _check_protected_pixels(original_page, checked_page, backgrounds, report, index + 1, allowed=allowed)
                     retained_ids = {entry['source_id'] for entry in report['retained_blocks']}
                     for block in layout_blocks:
                         if block.page != index + 1:

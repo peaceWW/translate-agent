@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select, update, delete
+from app.services.object_repository import ObjectRepository
 from app.services import accounts
 
 
@@ -14,6 +14,7 @@ class ObjectFiles:
         self.settings = settings
         self._client = client
         self._cache_lock = threading.RLock()
+        self.repository = ObjectRepository(lambda: accounts.engine())
 
     @property
     def enabled(self):
@@ -35,10 +36,7 @@ class ObjectFiles:
         return self._client
 
     def get(self, doc_id, kind='source'):
-        with accounts.engine().connect() as db:
-            row = db.execute(select(accounts.files).where(
-                accounts.files.c.doc_id == doc_id, accounts.files.c.kind == kind)).mappings().first()
-            return dict(row) if row else None
+        return self.repository.get(doc_id, kind)
 
     def _location(self, row):
         if row['endpoint'] != self.settings.s3_endpoint_url:
@@ -62,26 +60,11 @@ class ObjectFiles:
             bucket=self.settings.s3_bucket, object_key=f'users/{user_id}/{doc_id}/{kind}.pdf',
             created_at=datetime.now(timezone.utc).isoformat())
         row.update(size_bytes=len(content), sha256=digest, status='pending')
-        with accounts.engine().begin() as db:
-            owner = db.execute(select(accounts.owned.c.user_id).where(accounts.owned.c.doc_id == doc_id)).scalar()
-            if owner is not None and owner != user_id:
-                raise ValueError('文档归属不一致')
-            if not db.execute(select(accounts.users.c.id).where(accounts.users.c.id == user_id)).scalar():
-                raise ValueError('用户不存在')
-            if old:
-                db.execute(update(accounts.files).where(accounts.files.c.id == row['id']).values(**row))
-            else:
-                db.execute(accounts.files.insert().values(**row))
+        self.repository.prepare(row, old)
         self.client.put_object(**self._location(row), Body=content, ContentType='application/pdf',
                                Metadata={'sha256': digest})
         self.verify(row)
-        with accounts.engine().begin() as db:
-            owner = db.execute(select(accounts.owned.c.user_id).where(accounts.owned.c.doc_id == doc_id)).scalar()
-            if owner is None:
-                db.execute(accounts.owned.insert().values(doc_id=doc_id, user_id=user_id))
-            elif owner != user_id:
-                raise ValueError('文档归属不一致')
-            db.execute(update(accounts.files).where(accounts.files.c.id == row['id']).values(status='active'))
+        self.repository.activate(row)
         row['status'] = 'active'
         return row
 
@@ -119,14 +102,11 @@ class ObjectFiles:
 
     def delete_objects(self, doc_id):
         # Deleting a versioned object leaves bytes behind. Refuse before mutation.
-        with accounts.engine().connect() as db:
-            buckets = set(db.execute(select(accounts.files.c.bucket).where(accounts.files.c.doc_id == doc_id)).scalars())
+        buckets = self.repository.buckets(doc_id)
         for bucket in buckets:
             if self.client.get_bucket_versioning(Bucket=bucket).get('Status') in {'Enabled', 'Suspended'}:
                 raise ValueError('OSS bucket 启用了版本控制，不能保证彻底删除；需版本清理策略')
-        with accounts.engine().begin() as db:
-            rows = list(db.execute(select(accounts.files).where(accounts.files.c.doc_id == doc_id)).mappings())
-            db.execute(update(accounts.files).where(accounts.files.c.doc_id == doc_id).values(status='deleting'))
+        rows = self.repository.mark_deleting(doc_id)
         for row in rows:
             self.client.delete_object(**self._location(row))
             # Versioned buckets require a separate version-aware deletion policy.
@@ -140,6 +120,4 @@ class ObjectFiles:
                 raise ValueError('OSS 删除后文件仍存在')
 
     def forget(self, doc_id):
-        with accounts.engine().begin() as db:
-            db.execute(delete(accounts.files).where(accounts.files.c.doc_id == doc_id))
-            db.execute(delete(accounts.owned).where(accounts.owned.c.doc_id == doc_id))
+        self.repository.forget(doc_id)

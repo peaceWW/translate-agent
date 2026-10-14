@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy import delete
 from app.models.schemas import LLMConfig
 from app.services.llm import LLMService
-from app.services.accounts import current_user, user_config, engine, configs
+from app.api.auth import current_user
+from app.services.accounts import user_config, engine
+from app.services.account_repository import AccountRepository
 
 router = APIRouter(prefix='/api/llm', tags=['personal models'], dependencies=[Depends(current_user)])
 service = LLMService()
@@ -42,9 +43,7 @@ def resolve(config, user):
 @router.put('/config')
 async def save_config(config: LLMConfig, user=Depends(current_user)):
     cfg = resolve(config,user)
-    with engine().begin() as db:
-        db.execute(delete(configs).where(configs.c.user_id==user['id']))
-        db.execute(configs.insert().values(user_id=user['id'],value=cfg.model_dump_json()))
+    AccountRepository(engine).save_model_config(user['id'], cfg.model_dump_json())
     return cfg
 
 @router.post('/test')

@@ -31,11 +31,13 @@ class LLMService:
         "alibaba-translate",
     }
 
+    _shared_limits = WeakKeyDictionary()
+
     def __init__(self) -> None:
         self.settings = get_settings()
         # Persistent client pool keyed by (api_key, base_url) for HTTP connection
         # reuse (keep-alive).  Avoids a new TCP+TLS handshake per translation call.
-        self._limits = WeakKeyDictionary()
+        self._limits = self._shared_limits
         self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
 
     def deepseek_config(self) -> LLMConfig:
@@ -101,21 +103,33 @@ class LLMService:
         if loop not in self._limits:
             self._limits[loop] = asyncio.Semaphore(self.settings.llm_concurrency)
         queued = perf_counter()
-        async with self._limits[loop]:
-            started = perf_counter()
-            outcome = "failed"
+        acquired = False
+        started = queued
+        outcome = 'queue_timeout'
+        try:
             try:
-                # Includes SDK retries; a retry cannot restart the overall budget.
+                await asyncio.wait_for(self._limits[loop].acquire(),
+                    timeout=self.settings.llm_queue_timeout_seconds)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError('模型请求排队超时，请稍后重试') from exc
+            acquired = True
+            started = perf_counter()
+            outcome = 'failed'
+            try:
                 response = await asyncio.wait_for(client.chat.completions.create(**kwargs),
                     timeout=self.settings.llm_request_budget_seconds)
-                outcome = "ok"
+                outcome = 'ok'
                 return response
             except asyncio.TimeoutError as exc:
-                outcome = "timeout"
+                outcome = 'timeout'
                 raise TimeoutError(f"模型请求超过 {self.settings.llm_request_budget_seconds:g} 秒（含重试），已停止等待") from exc
-            finally:
-                logger.info("model request model=%s queue_seconds=%.3f request_seconds=%.3f outcome=%s",
-                            kwargs.get('model'), started-queued, perf_counter()-started, outcome)
+        finally:
+            finished = perf_counter()
+            if acquired:
+                self._limits[loop].release()
+            logger.info('model request model=%s queue_seconds=%.3f request_seconds=%.3f outcome=%s',
+                kwargs.get('model'), (started if acquired else finished)-queued,
+                finished-started if acquired else 0, outcome)
 
     def _build_messages(
         self, model: str, user_prompt: str, system_prompt: Optional[str], default_system: str,

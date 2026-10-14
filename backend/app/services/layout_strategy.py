@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from html import escape
 import re
 from app.services.document_structure import field_rows
+from app.services.terms_layout import (
+    _is_abbrev_token, _definition_looks_prose, _LEADING_ABBREV_DEF,
+    is_terms_heading, is_terms_abbrev_key, parse_terms_entries, format_terms_html, TERMS_CSS_RULES,
+)
+from app.services.pdf_regions import regions_allow_merge
 
 from app.models.schemas import BBox, BlockType, LayoutBlock
 from app.services.math_layout import (
@@ -61,17 +65,6 @@ _STRATEGY_LABELS = {
     StrategyId.BODY_FLOW.value: "正文压缩适配(字号/行距)",
 }
 
-_ABBREV_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9/+_-]{0,11}$")
-_LEADING_ABBREV_DEF = re.compile(
-    r"^([A-Z][A-Za-z0-9/+_-]{0,11})\s+(\S.*)$"
-)
-_FLAT_ABBREV_SPLIT = re.compile(
-    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9/+_-]{1,11})(?=\s*[\u4e00-\u9fff(A-Za-z])"
-)
-_TERMS_HEADING = re.compile(
-    r"^(?:Terms|Terminology|Glossary|缩略语|术语表?|名词解释)$",
-    re.I,
-)
 _CONFIDENCE_FLOOR = 0.45
 
 
@@ -143,50 +136,6 @@ def plan_from_strategy_id(strategy_id: str) -> ComposePlan:
     )
 
 
-def _is_abbrev_token(line: str) -> bool:
-    token = (line or "").strip()
-    if not _ABBREV_TOKEN.match(token):
-        return False
-    if token.lower() in {
-        "a", "an", "the", "or", "and", "to", "of", "in", "on", "for", "as",
-    }:
-        return False
-    letters = [c for c in token if c.isalpha()]
-    if not letters:
-        return False
-    # Glossary keys are ALL-CAPS or short mixed (QoR), not Title Case (Normal/Routing).
-    upper = sum(1 for c in letters if c.isupper())
-    lower = sum(1 for c in letters if c.islower())
-    if lower > upper:
-        return False
-    if len(token) > 6 and lower > 0:
-        return False
-    return True
-
-
-def is_terms_abbrev_key(text: str) -> bool:
-    """Standalone glossary key (AB / RMB / QoR) — not a formula scrap."""
-    return _is_abbrev_token((text or "").strip())
-
-
-def is_terms_heading(text: str) -> bool:
-    return bool(_TERMS_HEADING.match((text or "").strip()))
-
-
-def _definition_looks_prose(val: str) -> bool:
-    """True if the right-hand side is a real definition, not another key."""
-    text = (val or "").strip()
-    if not text or _is_abbrev_token(text):
-        return False
-    if any("\u4e00" <= c <= "\u9fff" for c in text):
-        return True
-    if " " in text and len(text) >= 4:
-        return True
-    if any(c.islower() for c in text) and len(text) >= 4:
-        return True
-    return len(text) >= 8
-
-
 def is_page_chrome(block: LayoutBlock) -> bool:
     """Running header / footer / page number — never a glossary row."""
     if block.type in {BlockType.HEADER, BlockType.FOOTER, BlockType.PAGE_NUMBER}:
@@ -203,6 +152,8 @@ def tag_page_chrome(blocks: list[LayoutBlock]) -> int:
     """
     n = 0
     for block in blocks:
+        if block.meta.get('region_kind') == 'rotated_text':
+            continue
         if block.type == BlockType.CAPTION:
             continue
         if block.type in {BlockType.HEADER, BlockType.FOOTER, BlockType.PAGE_NUMBER}:
@@ -284,6 +235,8 @@ def merge_chrome_runs(page_blocks: list[LayoutBlock]) -> int:
         for other in headers[index + 1:]:
             if other.source_id in used or other.page != host.page:
                 continue
+            if not regions_allow_merge(host, other):
+                continue
             overlap = min(host.bbox.y1, other.bbox.y1) - max(host.bbox.y0, other.bbox.y0)
             band = max(6.0, min(host.bbox.y1 - host.bbox.y0, other.bbox.y1 - other.bbox.y0) * 0.4)
             if overlap >= band or abs(host.bbox.y0 - other.bbox.y0) <= 4:
@@ -347,6 +300,8 @@ def unify_paragraph_font_sizes(page_blocks: list[LayoutBlock]) -> int:
             prev = group[-1]
             if prev.page != block.page:
                 continue
+            if not regions_allow_merge(prev, block):
+                continue
             gap = block.bbox.y0 - prev.bbox.y1
             x_overlap = min(block.bbox.x1, prev.bbox.x1) - max(block.bbox.x0, prev.bbox.x0)
             key = _split_paragraph_key(block)
@@ -404,7 +359,7 @@ def merge_soft_wrapped_paragraphs(page_blocks: list[LayoutBlock]) -> int:
         for other in bodies[index + 1:]:
             if other.source_id in used or other.page != host.page:
                 continue
-            if other.meta.get('paragraph_break_before') == 'indent':
+            if not regions_allow_merge(tail, other):
                 break
             gap = other.bbox.y0 - tail.bbox.y1
             overlap = min(other.bbox.x1, tail.bbox.x1) - max(other.bbox.x0, tail.bbox.x0)
@@ -1008,101 +963,3 @@ def merge_terms_column_pairs(page_blocks: list[LayoutBlock]) -> int:
 
 
 # ── Terms HTML (only when strategy_id == terms_rows) ─────────────────────────
-
-def parse_terms_entries(text: str) -> list[tuple[str, str]]:
-    """Parse abbrev/definition pairs — one or many glossary rows."""
-    raw = (text or "").strip()
-    if not raw:
-        return []
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-
-    # Single line: prefer multi-abbrev flat lists; else one "KEY definition" pair.
-    if len(lines) == 1:
-        flat_keys = _FLAT_ABBREV_SPLIT.findall(raw)
-        # Keep only keys that pass abbrev rules (drop Title-Case false hits).
-        flat_keys = [k for k in flat_keys if _is_abbrev_token(k)]
-        if len(flat_keys) >= 2:
-            pieces = _FLAT_ABBREV_SPLIT.split(raw)
-            if pieces[0].strip():
-                # Never discard a sentence prefix just because it contains acronyms.
-                return []
-            rebuilt: list[str] = []
-            i = 1
-            while i < len(pieces):
-                key = pieces[i].strip()
-                val = pieces[i + 1].strip() if i + 1 < len(pieces) else ""
-                if key and _is_abbrev_token(key):
-                    rebuilt.append(key)
-                    if val:
-                        rebuilt.append(val)
-                elif rebuilt and val:
-                    # Continuation of previous definition (Title-Case word).
-                    rebuilt[-1] = f"{rebuilt[-1]} {key} {val}".strip() if key else f"{rebuilt[-1]} {val}".strip()
-                i += 2
-            lines = rebuilt
-        else:
-            match = _LEADING_ABBREV_DEF.match(lines[0])
-            if (
-                match
-                and _is_abbrev_token(match.group(1))
-                and _definition_looks_prose(match.group(2))
-            ):
-                return [(match.group(1), match.group(2).strip())]
-            return []
-
-    entries: list[tuple[str, str]] = []
-    i = 0
-    while i < len(lines):
-        if _is_abbrev_token(lines[i]):
-            key = lines[i]
-            i += 1
-            parts: list[str] = []
-            while i < len(lines) and not _is_abbrev_token(lines[i]):
-                parts.append(lines[i])
-                i += 1
-            if parts:
-                entries.append((key, " ".join(parts)))
-        else:
-            i += 1
-    return entries
-
-
-def format_terms_html(text: str) -> tuple[str, str]:
-    raw = text or ""
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if lines and (is_terms_heading(lines[0]) or lines[0] in {"术语", "术语表", "缩略语", "名词解释"}):
-        lines = lines[1:]
-        raw = "\n".join(lines)
-    entries = parse_terms_entries(raw)
-    # One glossary row is enough for a two-column table (Cadence per-entry blocks).
-    if len(entries) >= 1:
-        rows: list[str] = []
-        prose_parts: list[str] = []
-        for key, val in entries:
-            prose_parts.append(key)
-            prose_parts.append(val)
-            rows.append(
-                "<tr>"
-                f'<td class="terms-key">{escape(key)}</td>'
-                f'<td class="terms-val">{escape(val)}</td>'
-                "</tr>"
-            )
-        html = '<table class="terms-table">' + "".join(rows) + "</table>"
-        return html, "".join(prose_parts)
-    # Definition-only cell inside a Terms section (abbrev is a sibling block).
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if len(lines) >= 2:
-        html = "<br/>".join(escape(ln) for ln in lines)
-        return html, "".join(lines)
-    return escape(raw), raw
-
-
-TERMS_CSS_RULES = (
-    "table.terms-table{width:100%;table-layout:fixed;border-collapse:collapse;"
-    "margin:0;padding:0}"
-    # Fixed key column (~figure-2 tab stop): abbrev left, definition in a shared column.
-    "td.terms-key{text-align:left;vertical-align:top;white-space:nowrap;"
-    "padding:0 8pt 1pt 0;width:48pt;font-weight:bold}"
-    "td.terms-val{text-align:left;vertical-align:top;padding:0;"
-    "font-weight:normal;white-space:normal}"
-)

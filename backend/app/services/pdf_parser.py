@@ -14,6 +14,8 @@ from app.services.pdf_text import font_control_maps, line_text, infer_text_align
 from app.services.math_layout import is_toc_text, visible_prose
 from app.services.pdf_artwork import visible_vector_regions
 from app.services.layout_strategy import is_terms_abbrev_key, is_terms_heading
+from app.services.pdf_regions import RegionRules, page_separators, segment_text_blocks
+from app.services.pdf_background import presentation_backgrounds
 
 
 SECTION_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[IVXLC]+\.\s+)[A-Z].+")
@@ -59,13 +61,16 @@ def _line_records(raw_block: dict, control_maps) -> list[dict]:
         stripped = (span_text or "").strip()
         width = float(bbox[2]) - float(bbox[0])
         # MuPDF sometimes leaves a 1–3pt “ghost” line in the paragraph gap.
-        ghost = bool(stripped) and width < 10 and len(stripped) <= 3
+        marker = bool(re.fullmatch(r'[•●▪■\uf06c\uf06e]', stripped))
+        ghost = bool(stripped) and width < 10 and len(stripped) <= 3 and not marker
         records.append({
             "text": span_text,
             "bbox": bbox,
             "empty": (not stripped) or ghost,
             "has_sup": "<sup>" in span_text,
             "has_sub": "<sub>" in span_text,
+            "spans": line.get("spans", []),
+            "source_refs": line.get("source_refs", []),
         })
     return records
 
@@ -121,6 +126,7 @@ def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]
     groups: list[list[dict]] = []
     current: list[dict] = []
     last_nonempty: dict | None = None
+    blank_before = False
 
     def flush() -> None:
         nonlocal current
@@ -134,13 +140,19 @@ def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]
             # Blank line always ends the current paragraph.
             if current:
                 flush()
+            blank_before = True
             continue
+        if blank_before:
+            rec['paragraph_break_before'] = 'blank'
+            blank_before = False
         if last_nonempty is not None:
             gap = rec["bbox"][1] - last_nonempty["bbox"][3]
             indented = starts_indented_paragraph(rec, last_nonempty)
             if (gap >= gap_threshold or indented) and current:
                 if indented:
                     rec['paragraph_break_before'] = 'indent'
+                else:
+                    rec['paragraph_break_before'] = 'gap'
                 flush()
         current.append(rec)
         last_nonempty = rec
@@ -151,20 +163,32 @@ def _split_line_records_into_paragraphs(records: list[dict]) -> list[list[dict]]
 class PDFParserService:
     """Parse PDF into a layout tree of blocks with bbox and translate flags."""
 
+    def __init__(self, region_rules: RegionRules | None = None):
+        self.region_rules = region_rules or RegionRules()
+
     @serialized_pdf
-    def parse(self, pdf_path: Path, asset_dir: Optional[Path] = None) -> list[LayoutBlock]:
+    def parse(self, pdf_path: Path, asset_dir: Optional[Path] = None,
+              *, pages: Optional[list[int]] = None) -> list[LayoutBlock]:
         fitz.TOOLS.set_small_glyph_heights(True)
         doc = fitz.open(pdf_path)
+        if doc.needs_pass:
+            doc.close()
+            raise ValueError('PDF 需要打开密码，请上传已解锁且有翻译权限的副本')
+        if pages is not None and (not pages or any(type(p) is not int or not 1 <= p <= len(doc) for p in pages)):
+            doc.close()
+            raise ValueError('页码必须是 PDF 范围内的正整数')
         blocks: list[LayoutBlock] = []
         asset_dir = asset_dir or pdf_path.parent / f"{pdf_path.stem}_assets"
         asset_dir.mkdir(parents=True, exist_ok=True)
 
-        for page_index in range(len(doc)):
+        for page_index in (sorted({p - 1 for p in pages}) if pages is not None else range(len(doc))):
             page = doc[page_index]
             page_dict = page.get_text("dict")
             control_maps = font_control_maps(page)
             page_height = page.rect.height
             image_rects = [fitz.Rect(info["bbox"]) for info in page.get_image_info()]
+            backgrounds, _ = presentation_backgrounds(page)
+            image_rects = [r for r in image_rects if r not in backgrounds]
             vector_rects = visible_vector_regions(page)
 
             # Extract images first
@@ -196,7 +220,12 @@ class PDFParserService:
                 except Exception:  # noqa: BLE001
                     continue
 
-            for bi, raw in enumerate(page_dict.get("blocks", [])):
+            raw_blocks = segment_text_blocks(
+                page_dict.get("blocks", []),
+                obstacles=page_separators(page) if self.region_rules.enabled else (),
+                rules=self.region_rules,
+            )
+            for bi, raw in enumerate(raw_blocks):
                 if raw.get("type") != 0:
                     continue  # skip image blocks here (handled above)
                 line_recs = _line_records(raw, control_maps)
@@ -241,11 +270,7 @@ class PDFParserService:
                         block_type = BlockType.FORMULA
                         translate = False
 
-                    spans = [
-                        s
-                        for line in raw.get("lines", [])
-                        for s in line.get("spans", [])
-                    ]
+                    spans = [s for record in group for s in record.get("spans", [])]
                     # Prefer spans that fall inside this paragraph's vertical band.
                     y0, y1 = bbox[1], bbox[3]
                     local_spans = [
@@ -301,6 +326,10 @@ class PDFParserService:
                     )) and block_type not in {BlockType.HEADER, BlockType.FOOTER, BlockType.PAGE_NUMBER}:
                         block_type = BlockType.SECTION
                     toc = is_toc_text(plain_text)
+                    if raw.get('region_kind') == 'rotated_text':
+                        # Composition currently inserts horizontal text only.
+                        # Keep the source object rather than flatten its transform.
+                        translate = False
                     # Build a synthetic raw dict for align inference on this slice.
                     slice_raw = {
                         "bbox": bbox,
@@ -348,6 +377,14 @@ class PDFParserService:
                                 "paragraph_of": len(para_groups) if len(para_groups) > 1 else None,
                                 "paragraph_break_before": group[0].get('paragraph_break_before'),
                                 "first_line_indent": max(0.0, float(group[0]['bbox'][0]) - bbox[0]),
+                                **({
+                                    "region_id": f"p{page_index + 1}_{raw['region_id']}",
+                                    "region_version": raw['region_version'],
+                                    "region_kind": raw['region_kind'],
+                                    "region_boundary_before": raw['region_boundary_before'],
+                                    "region_source_lines": [ref for r in group for ref in r['source_refs']],
+                                    "text_direction": list(raw['lines'][0].get('dir', (1., 0.))),
+                                } if raw.get('region_version') else {}),
                             },
                         )
                     )
@@ -666,6 +703,9 @@ class PDFParserService:
     @serialized_pdf
     def page_count(self, pdf_path: Path) -> int:
         doc = fitz.open(pdf_path)
+        if doc.needs_pass:
+            doc.close()
+            raise ValueError('PDF 需要打开密码，请上传已解锁且有翻译权限的副本')
         n = len(doc)
         doc.close()
         return n

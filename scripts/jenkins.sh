@@ -57,12 +57,16 @@ build() {
     install_dependencies .ci-venv/bin/python
     # Temporary test data stays out of the deployable artifact.
     export DATA_DIR="$ROOT/ci-output/test-data"
+    export STORAGE_BACKEND=local UPLOAD_TRANSLATED_TO_OSS=false
+    export DATABASE_URL="sqlite:///$DATA_DIR/accounts.sqlite3"
+    mkdir -p "$DATA_DIR"
+    (cd backend && ../.ci-venv/bin/python -m scripts.migrate_database)
     # Build the four font faces before async tests start their timed operations.
     (cd backend && ../.ci-venv/bin/python -c 'from app.services.pdf_fonts import _measurement_font; [_measurement_font(b,p) for p in ("yahei","simsun") for b in (False,True)]')
     (cd backend && ../.ci-venv/bin/python -m unittest discover -s tests -v)
     (cd frontend && npm ci && npm run build)
     # Explicit allowlist: no API keys, source PDFs, runtime data or virtualenvs.
-    tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/requirements.txt frontend/dist scripts/jenkins.sh
+    tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/scripts backend/requirements.txt frontend/dist scripts/jenkins.sh
     (cd ci-output && sha256sum academic-translate.tar.gz > academic-translate.sha256)
     log '构建、测试、打包完成'
 }

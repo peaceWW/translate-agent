@@ -1,4 +1,7 @@
 export type DocumentMeta = {
+  oss_upload_status?: string
+  oss_upload_message?: string
+  oss_object_key?: string | null
   selected_pages?: number[] | null
   translation_model?: string
   translation_provider?: string
@@ -51,6 +54,7 @@ export type TranslateResult = {
 }
 
 export type LLMConfig = {
+  translation_mode?: 'auto' | 'text' | 'vision'
   provider: string
   model: string
   api_key: string
@@ -94,6 +98,7 @@ export const api = {
   getDoc: (docId: string) =>
     request<{ meta: DocumentMeta; result: TranslateResult | null }>(`/api/documents/${docId}`),
 
+  uploadTranslated: (docId: string) => request<DocumentMeta>(`/api/documents/${docId}/upload-translated`, { method: 'POST' }),
   getProgress: (docId: string) =>
     request<{ meta: DocumentMeta; revision: string }>(`/api/documents/${docId}/progress`),
 

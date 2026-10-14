@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Literal, Any, Optional
 
 from pydantic import BaseModel, Field, StrictInt
 
@@ -55,6 +55,9 @@ class TranslatedBlock(BaseModel):
 
 
 class DocumentMeta(BaseModel):
+    oss_upload_status: str = "not_uploaded"
+    oss_upload_message: str = ""
+    oss_object_key: Optional[str] = None
     selected_pages: Optional[list[int]] = None
     protected_terms: list[str] = Field(default_factory=list)
     doc_id: str
@@ -103,6 +106,7 @@ class LLMConfig(BaseModel):
     vision_base_url: str = ""
     vision_api_key: str = ""
     body_font: str = Field(default="yahei", pattern="^(yahei|simsun)$")
+    translation_mode: Literal["auto", "text", "vision"] = "auto"
     vision_scale: float = 2.0            # page render DPI multiplier
 
     def effective_translation_config(self) -> "LLMConfig":
@@ -133,6 +137,8 @@ class LLMConfig(BaseModel):
 
     def has_vision_model(self) -> bool:
         """True when a dedicated vision model is configured or the main model looks multimodal."""
+        if self.translation_mode != "auto":
+            return self.translation_mode == "vision"
         name = (self.vision_model or self.model or "").lower()
         markers = ("deepseek-flash", "vl", "vision", "gpt-4o", "gpt-4.1", "gemini", "claude-3", "claude-4", "qwen2.5-vl")
         return bool(self.vision_model) or any(m in name for m in markers)

@@ -34,8 +34,12 @@ from app.services.translation_validation import validate_page, validate_result, 
 from app.services.page_renderer import PageRenderer
 from app.services.pdf_composer import PDFComposerService, LAYOUT_VERSION
 from app.services.pdf_parser import PDFParserService
+from app.services.pdf_regions import RegionRules
 from app.services.qa import QAService
 from app.services.object_storage import ObjectFiles
+from app.services.task_repository import TaskRepository, RUNNING, atomic_json, DocumentBusy
+from app.services.file_publication import FilePublication, UploadCoordinator
+from threading import RLock
 from app.services.structured_translator import StructuredTranslator
 
 logger = logging.getLogger(__name__)
@@ -47,8 +51,14 @@ class DocumentAgent:
     def __init__(self) -> None:
         self.settings = get_settings()
         self.object_files = ObjectFiles(self.settings)
+        self.store = TaskRepository(self.settings.data_dir)
+        self.publication = FilePublication(self.settings, self.object_files)
+        self._state_lock = RLock()
+        self._executing = set()
+        self.uploads = UploadCoordinator(self.publication, self.get_meta, self._save_index,
+            self._assert_idle, self.assert_current_run, self.output_pdf_path, self._state_lock)
         self.llm = LLMService()
-        self.parser = PDFParserService()
+        self.parser = PDFParserService(RegionRules(enabled=self.settings.pdf_region_analysis))
         self.composer = PDFComposerService()
         self.renderer = PageRenderer()
         self.translator = TranslationAgent(self.llm)
@@ -63,10 +73,10 @@ class DocumentAgent:
         self._load_index()
 
     def _index_path(self) -> Path:
-        return self.settings.data_dir / "documents.json"
+        return self.store.index_path
 
     def _doc_dir(self, doc_id: str) -> Path:
-        return self.settings.data_dir / "docs" / doc_id
+        return self.store.document_dir(doc_id)
 
     def _load_index(self) -> None:
         path = self._index_path()
@@ -86,16 +96,68 @@ class DocumentAgent:
                     meta.output_ready = meta.status == "completed" and self.output_pdf_path(meta.doc_id).exists()
                 self._docs[meta.doc_id] = meta
             # Rewrite index if any stale entries were removed
-            if dirty:
-                self._save_index()
+            # Startup reconciliation persists under the workspace writer lease.
 
     def _save_index(self) -> None:
-        path = self._index_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps([m.model_dump() for m in self._docs.values()], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with self._state_lock:
+            self.store.save_index(self._docs.values())
+
+    def result_revision(self, doc_id):
+        return self.store.revision(doc_id)
+
+    def assert_current_run(self, doc_id, run_id):
+        if self._docs[doc_id].translation_run_id != run_id:
+            raise ValueError('翻译任务已更新，拒绝旧任务写入')
+
+    def startup(self):
+        self._docs.clear()
+        self._layouts.clear()
+        self._results.clear()
+        self._load_index()
+        self.recover_interrupted()
+
+    def recover_interrupted(self):
+        """Called only after the server acquires its exclusive workspace lease."""
+        for meta in self._docs.values():
+            result = self.get_result(meta.doc_id)
+            if result and result.translation_run_id != meta.translation_run_id:
+                meta.status = 'failed'
+                meta.output_ready = False
+                meta.completed_pages = []
+                meta.message = '任务发布未完成，结果版本不一致，请重新翻译'
+            if meta.status in RUNNING:
+                result = self.get_result(meta.doc_id)
+                same_run = result and result.translation_run_id == meta.translation_run_id
+                meta.completed_pages = self.store.valid_published_pages(meta) if same_run else []
+                meta.current_page = None
+                self.fail_translation(meta.doc_id, '服务重启导致任务中断，可重试；已发布页面保留')
+            if meta.oss_upload_status == 'uploading':
+                meta.oss_upload_status = 'failed'
+                meta.oss_upload_message = '上传因服务重启中断，请重试；本地文件已保留'
+        self._save_index()
+
+    def _assert_idle(self, doc_id):
+        meta = self._docs[doc_id]
+        if meta.status in RUNNING or meta.oss_upload_status == 'uploading' or doc_id in self._executing:
+            raise DocumentBusy('该文档正在处理，请等待完成')
+
+    def _start_maintenance(self, doc_id, status):
+        with self._state_lock:
+            self._assert_idle(doc_id)
+            meta = self._docs[doc_id]
+            before = meta.model_copy(deep=True)
+            self._executing.add(doc_id)
+            try:
+                meta.status = status
+                meta.completed_pages = []
+                meta.output_ready = False
+                self._save_index()
+            except Exception:
+                for key, value in before:
+                    setattr(meta, key, value)
+                self._executing.discard(doc_id)
+                raise
+            return before
 
     async def save_upload(self, filename: str, content: bytes, user_id: str | None = None) -> DocumentMeta:
         doc_id = uuid4().hex
@@ -141,23 +203,32 @@ class DocumentAgent:
         return self._docs.get(doc_id)
 
     def delete_doc(self, doc_id: str) -> None:
+        with self._state_lock:
+            self._assert_idle(doc_id)
+            self._executing.add(doc_id)
+        try:
+            self._delete_doc(doc_id)
+        finally:
+            self._executing.discard(doc_id)
+
+    def _delete_doc(self, doc_id: str) -> None:
         """Delete a document and all associated files (source, translation, assets)."""
         if doc_id not in self._docs:
             raise ValueError("文档不存在")
-        if self._docs[doc_id].status in {'queued','parsing','annotating','translating','qa','composing'}:
-            raise ValueError('运行中的任务不能删除')
-        if self.object_files.enabled:
+        has_remote = self.object_files.enabled or bool(self.object_files.get(doc_id, 'translated'))
+        if has_remote:
             self.object_files.delete_objects(doc_id)
         import shutil
         directory = self._doc_dir(doc_id)
         if directory.exists():
             shutil.rmtree(directory)  # Failure must be visible; never report false success.
-        if self.object_files.enabled:
+        if has_remote:
             self.object_files.forget(doc_id)
-        self._docs.pop(doc_id, None)
-        self._results.pop(doc_id, None)
-        self._layouts.pop(doc_id, None)
-        self._save_index()
+        with self._state_lock:
+            self._docs.pop(doc_id, None)
+            self._results.pop(doc_id, None)
+            self._layouts.pop(doc_id, None)
+            self._save_index()
 
     def get_result(self, doc_id: str) -> Optional[TranslateResult]:
         if doc_id in self._results:
@@ -190,19 +261,22 @@ class DocumentAgent:
         return self._doc_dir(doc_id) / "translated.pdf"
 
     def _save_result(self, result: TranslateResult) -> None:
-        if self.object_files.enabled and result.status == 'completed' and result.output_pdf:
-            source = self.object_files.get(result.doc_id)
-            if not source:
-                raise ValueError('原文 OSS 记录不存在')
-            self.object_files.put(result.doc_id, source['user_id'], 'translated.pdf',
-                                  Path(result.output_pdf).read_bytes(), kind='translated')
-        path = self._doc_dir(result.doc_id) / "result.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        temporary.replace(path)
+        self.assert_current_run(result.doc_id, result.translation_run_id)
+        self.store.save_result(result)
         self._results[result.doc_id] = result
         if result.status in {'completed', 'failed'}:
             self._log_quality_result(result)
+
+    def upload_translated(self, doc_id, path=None, *, required=False):
+        return self.uploads.upload(doc_id, path, required=required)
+
+    async def upload_translated_async(self, doc_id, path=None, *, required=False):
+        return await self.uploads.upload_async(doc_id, path, required=required)
+
+    async def _publish_completed(self, result):
+        if self.object_files.enabled or self.settings.upload_translated_to_oss:
+            await self.upload_translated_async(result.doc_id, Path(result.output_pdf), required=self.object_files.enabled)
+        self._save_result(result)
 
     @staticmethod
     def _log_quality_result(result: TranslateResult) -> None:
@@ -219,6 +293,22 @@ class DocumentAgent:
         return self._doc_dir(doc_id) / "runs" / meta.translation_run_id / f"page-{page_number}.pdf"
 
     def begin_translation(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> str:
+        with self._state_lock:
+            before = self._docs[doc_id].model_copy(deep=True)
+            previous_result = self.get_result(doc_id)
+            try:
+                return self._begin_translation(doc_id, req, config)
+            except Exception:
+                for key, value in before:
+                    setattr(self._docs[doc_id], key, value)
+                if previous_result is not None:
+                    self._results[doc_id] = previous_result
+                else:
+                    self._results.pop(doc_id, None)
+                raise
+
+    def _begin_translation(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> str:
+        self._assert_idle(doc_id)
         meta = self._docs[doc_id]
         pages = req.pages if req.pages is not None else list(range(1, meta.page_count+1))
         if not pages or any(isinstance(p, bool) or p < 1 or p > meta.page_count for p in pages):
@@ -233,14 +323,17 @@ class DocumentAgent:
         if previous:
             snapshot = self._doc_dir(doc_id) / 'runs' / meta.translation_run_id / 'retry-source.json'
             snapshot.parent.mkdir(parents=True, exist_ok=True)
-            snapshot.write_text(json.dumps({
+            atomic_json(snapshot, {
                 'layout': [b.model_dump() for b in previous_layout],
                 'blocks': [b.model_dump() for b in previous.blocks],
-            }, ensure_ascii=False), encoding='utf8')
+            })
         meta.translation_model = config.model
         meta.translation_provider = config.provider
         meta.source_lang = req.source_lang
         meta.target_lang = req.target_lang
+        meta.oss_upload_status = "not_uploaded"
+        meta.oss_upload_message = ""
+        meta.oss_object_key = None
         meta.completed_pages = []
         meta.current_page = None
         meta.output_ready = False
@@ -259,7 +352,7 @@ class DocumentAgent:
         meta = self._docs[doc_id]
         meta.status = "failed"
         meta.output_ready = False
-        meta.message = f"{message}；已完成 {len(meta.completed_pages)}/{meta.page_count} 页仍可查看"
+        meta.message = f"{message}；已完成 {len(meta.completed_pages)}/{len(meta.selected_pages or range(1, meta.page_count + 1))} 页仍可查看"
         result = self.get_result(doc_id)
         if result and result.translation_run_id == meta.translation_run_id:
             result.status = "failed"
@@ -276,11 +369,19 @@ class DocumentAgent:
         run_id = run_id or self.begin_translation(doc_id, req, config)
         if self._docs[doc_id].translation_run_id != run_id:
             raise ValueError("翻译任务已更新")
+        if self._docs[doc_id].status != "queued":
+            raise ValueError("任务不在待执行状态，拒绝重复执行")
+        if doc_id in self._executing:
+            raise ValueError('翻译任务已被认领')
+        self._executing.add(doc_id)
         try:
             return await self._translate_pages(doc_id, req, config)
-        except Exception as exc:
-            self.fail_translation(doc_id, str(exc))
+        except (Exception, asyncio.CancelledError) as exc:
+            if self._docs[doc_id].translation_run_id == run_id:
+                self.fail_translation(doc_id, str(exc) or '任务已中断，可重试')
             raise
+        finally:
+            self._executing.discard(doc_id)
 
     async def _translate_pages(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> TranslateResult:
         meta = self._docs[doc_id]
@@ -290,16 +391,14 @@ class DocumentAgent:
         meta.progress = 5
         meta.message = "正在解析 PDF 版面..."
         self._save_index()
-        pdf_path = self.source_pdf_path(doc_id)
+        pdf_path = await asyncio.to_thread(self.source_pdf_path, doc_id)
         blocks = await asyncio.to_thread(self.parser.parse, pdf_path, asset_dir=self._doc_dir(doc_id) / "assets")
         for block in blocks:
             block.meta["body_font"] = config.body_font
         from app.services.personal_terms import apply_terms
         apply_terms(blocks, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
         self._layouts[doc_id] = blocks
-        (self._doc_dir(doc_id) / "layout.json").write_text(
-            json.dumps([b.model_dump() for b in blocks], ensure_ascii=False, indent=2), encoding="utf-8",
-        )
+        self.store.save_layout(doc_id, blocks)
         if not any(b.text.strip() for b in blocks):
             raise ValueError("未识别到可翻译文本，暂不支持扫描版 PDF")
 
@@ -354,6 +453,8 @@ class DocumentAgent:
             ]
             if not need:
                 return page_results
+            logger.info('translation fallback page=%s blocks=%s reasons=%s',
+                need[0].page, len(need), [by_id[b.source_id].qa.get('translation_status', 'invalid') for b in need])
             repaired = await asyncio.gather(*[_classic_one(b) for b in need])
             for tb in repaired:
                 by_id[tb.source_id] = tb
@@ -493,11 +594,16 @@ class DocumentAgent:
             return page_blocks, page_results, aggregate, stats, timings, total, failed
 
         meta.status = "translating"
-        meta.current_page = 1
+        selected_pages = tuple(meta.selected_pages or range(1, meta.page_count + 1))
+        async def prepare_selected(index):
+            return await prepare_page(selected_pages[index - 1])
+
+        meta.current_page = selected_pages[0]
         meta.message = "正在识别并翻译页面…"
         self._save_index()
-        async with ordered_pages(prepare_page, meta.page_count, self.settings.page_concurrency) as prepared:
-            async for page_number, values in prepared:
+        async with ordered_pages(prepare_selected, len(selected_pages), self.settings.page_concurrency, self.settings.page_prefetch) as prepared:
+            async for selected_index, values in prepared:
+                page_number = selected_pages[selected_index - 1]
                 page_blocks, page_results, counts, stats, timings, total, failed = values
                 meta.current_page = page_number
                 for key, value in counts.items():
@@ -509,7 +615,7 @@ class DocumentAgent:
                 for key in ('candidates', 'llm', 'heuristic', 'failed'):
                     annotate_stats[key] += stats.get(key, 0)
                 compose_started = perf_counter()
-                meta.progress = 5 + 90 * ((page_number - 1) + .8) / meta.page_count
+                meta.progress = 5 + 90 * ((selected_index - 1) + .8) / len(selected_pages)
                 if failed:
                     meta.message = (
                         f"第 {page_number}/{meta.page_count} 页：已翻译 {total - failed}/{total} 段"
@@ -531,9 +637,7 @@ class DocumentAgent:
                 logger.info("page completed doc=%s run=%s page=%s timings=%s", doc_id,
                             meta.translation_run_id, page_number, timings)
                 # Persist only fully prepared pages; other workers may be annotating.
-                (self._doc_dir(doc_id) / "layout.json").write_text(
-                    json.dumps([b.model_dump() for b in blocks if b.page <= page_number],
-                               ensure_ascii=False, indent=2), encoding="utf8")
+                self.store.save_layout(doc_id, [b for b in blocks if b.page <= page_number])
                 result.blocks.extend(page_results)
                 result.qa = self.qa.check(result.blocks, target_lang=req.target_lang)
                 for key in ("translated_blocks", "protected_regions_checked"):
@@ -568,21 +672,21 @@ class DocumentAgent:
                 aggregate.setdefault("style_warnings", []).extend(report.get("style_warnings", []))
                 if aggregate.get("pixel_warnings"):
                     aggregate["details"].extend(aggregate["pixel_warnings"])
-                aggregate["page_count"] = page_number
+                aggregate["page_count"] = selected_index
                 aggregate["details"].extend(
                     f"第 {entry['page']} 页：{entry['reason']}" for entry in aggregate["style_warnings"]
                 )
                 aggregate["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate["pixel_warnings"] or aggregate["style_warnings"] else "in_progress"
                 result.layout_report = dict(aggregate)
-                meta.progress = 5 + 90 * page_number / meta.page_count
-                meta.message = f"已完成 {page_number}/{meta.page_count} 页，可查看已完成页面"
+                meta.progress = 5 + 90 * selected_index / len(selected_pages)
+                meta.message = f"已完成 {selected_index}/{len(selected_pages)} 个所选页，可查看已完成页面"
                 result.status = "translating"
                 result.progress = meta.progress
                 result.message = meta.message
                 self._save_result(result)
                 # Publish only after the checked PDF and its result are durably available.
                 meta.completed_pages.append(page_number)
-                meta.current_page = min(page_number + 1, meta.page_count)
+                meta.current_page = selected_pages[selected_index] if selected_index < len(selected_pages) else None
                 meta.status = "translating"
                 self._save_index()
                 await asyncio.sleep(0)
@@ -592,7 +696,8 @@ class DocumentAgent:
         meta.message = "所有页面已可阅读，正在合并全文 PDF..."
         self._save_index()
         await asyncio.to_thread(self.composer.assemble_pages, pdf_path, self.output_pdf_path(doc_id),
-                                [self.page_pdf_path(doc_id, p) for p in meta.completed_pages])
+                                [self.page_pdf_path(doc_id, p) if p in selected_pages else None
+                                 for p in range(1, meta.page_count + 1)])
         result.layout_report["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate.get("pixel_warnings") or aggregate.get("style_warnings") else "passed"
         if result.layout_report["status"] == "needs_review":
             result.qa.overall_pass = False
@@ -601,7 +706,7 @@ class DocumentAgent:
         result.progress = 100
         result.output_pdf = str(self.output_pdf_path(doc_id))
         result.message = "翻译完成" if result.qa.overall_pass else "翻译完成（存在 QA 告警）"
-        self._save_result(result)
+        await self._publish_completed(result)
         meta.status = "completed"
         meta.output_ready = True
         meta.progress = 100
@@ -610,6 +715,22 @@ class DocumentAgent:
         return result
 
     def rebuild_layout(self, doc_id: str) -> TranslateResult:
+        self._start_maintenance(doc_id, 'composing')
+        meta = self._docs[doc_id]
+        try:
+            result = self._rebuild_layout(doc_id)
+            if self.object_files.enabled or self.settings.upload_translated_to_oss:
+                self.upload_translated(doc_id, Path(result.output_pdf), required=self.object_files.enabled)
+            meta.status = 'completed'
+            self._save_index()
+            return result
+        except Exception as exc:
+            self.fail_translation(doc_id, str(exc))
+            raise
+        finally:
+            self._executing.discard(doc_id)
+
+    def _rebuild_layout(self, doc_id: str) -> TranslateResult:
         """Recompose cached translations without another model call."""
         meta = self.get_meta(doc_id)
         result = self.get_result(doc_id)
@@ -632,9 +753,8 @@ class DocumentAgent:
                               fresh, rebound, report=report)
         result.blocks = rebound
         self._layouts[doc_id] = fresh
-        (self._doc_dir(doc_id) / "layout.json").write_text(
-            json.dumps([b.model_dump() for b in fresh], ensure_ascii=False, indent=2), encoding="utf-8",
-        )
+        self.store.save_layout(doc_id, fresh)
+        result.status = "completed"
         result.output_pdf = str(self.output_pdf_path(doc_id))
         result.layout_report = report
         result.qa = self.qa.check(rebound, target_lang=meta.target_lang)
@@ -674,7 +794,25 @@ class DocumentAgent:
         citations = [p.split("\n", 1)[0] for p in context_parts[:5]]
         return ChatResponse(answer=answer, citations=citations)
 
-    async def retranslate_block(
+    async def retranslate_block(self, doc_id, source_id, **kwargs):
+        before = self._start_maintenance(doc_id, 'translating')
+        meta = self._docs[doc_id]
+        try:
+            value = await self._retranslate_block(doc_id, source_id, **kwargs)
+            if value is None:
+                for key, previous in before:
+                    setattr(meta, key, previous)
+            else:
+                meta.status = 'completed' if meta.output_ready else 'failed'
+            self._save_index()
+            return value
+        except (Exception, asyncio.CancelledError) as exc:
+            self.fail_translation(doc_id, str(exc) or '重译中断，请重试')
+            raise
+        finally:
+            self._executing.discard(doc_id)
+
+    async def _retranslate_block(
         self,
         doc_id: str,
         source_id: str,
@@ -714,27 +852,32 @@ class DocumentAgent:
         qa = self.qa.check(new_blocks, target_lang=target_lang)
         result.blocks = new_blocks
         result.qa = qa
-        (self._doc_dir(doc_id) / "result.json").write_text(
-            result.model_dump_json(indent=2),
-            encoding="utf-8",
-        )
+        self._save_result(result)
         # A modified block must invalidate the previous PDF on any layout failure.
         report = {}
         meta = self.get_meta(doc_id)
         try:
-            self.composer.compose(self.source_pdf_path(doc_id), self.output_pdf_path(doc_id), layout, new_blocks, report=report)
+            source = await asyncio.to_thread(self.source_pdf_path, doc_id)
+            await asyncio.to_thread(self.composer.compose, source, self.output_pdf_path(doc_id), layout, new_blocks, report=report)
             result.output_pdf = str(self.output_pdf_path(doc_id))
-            self._save_result(result)
+            result.status = 'completed'
+            result.message = '区块重译与排版完成'
+            await self._publish_completed(result)
             if meta:
                 meta.output_ready = True
+                meta.message = result.message
         except Exception as exc:
+            result.status = 'failed'
+            result.message = f'区块重译排版失败：{exc}'
+            if meta:
+                meta.message = result.message
             result.output_pdf = None
             report.update(version=LAYOUT_VERSION, status="failed", details=[str(exc)])
             result.qa.overall_pass = False
             if meta:
                 meta.output_ready = False
         result.layout_report = report
-        (self._doc_dir(doc_id) / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
+        self._save_result(result)
         self._log_quality_result(result)
         self._save_index()
         self._results[doc_id] = result
