@@ -26,8 +26,8 @@ def default_log_path() -> Path:
 
 
 def setup_logging(log_path: Path | None = None) -> Path:
-    """Attach INFO handlers for ``app.*`` loggers; never fail process startup."""
-    path = Path(os.environ.get("BACKEND_LOG", "") or log_path or default_log_path())
+    """Attach app handlers; an explicit path overrides the environment default."""
+    path = Path(log_path or os.environ.get("BACKEND_LOG", "") or default_log_path())
     path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(path.resolve())
 

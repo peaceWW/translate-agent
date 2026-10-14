@@ -5,7 +5,7 @@ from app.api import documents, llm
 from app.core.config import get_settings
 from app.core.logging_setup import setup_logging
 
-# Ensure app.services.* (排版判定等) INFO logs reach .runtime/backend.log
+# BACKEND_LOG selects the CI/service destination; local startup uses .runtime.
 setup_logging()
 
 settings = get_settings()

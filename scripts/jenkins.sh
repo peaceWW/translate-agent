@@ -57,6 +57,7 @@ build() {
     install_dependencies .ci-venv/bin/python
     # Temporary test data stays out of the deployable artifact.
     export DATA_DIR="$ROOT/ci-output/test-data"
+    export BACKEND_LOG="$ROOT/ci-output/backend-test.log"
     export STORAGE_BACKEND=local UPLOAD_TRANSLATED_TO_OSS=false
     export DATABASE_URL="sqlite:///$DATA_DIR/accounts.sqlite3"
     mkdir -p "$DATA_DIR"

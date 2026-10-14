@@ -361,6 +361,8 @@ data/
 
 ## 测试与验证
 
+Jenkins 构建测试的应用日志写入工作区 `ci-output/backend-test.log`，阶段输出写入 `ci-output/build.log`，均由流水线归档。部署后的服务日志写入 `$HOME/academic-translate/shared/logs/backend.log`；本地启动默认使用 `.runtime/backend.log`。构建时的日志路径不表示服务访问地址或部署目录。
+
 后端测试，在 `backend/` 下运行：
 
 ```powershell

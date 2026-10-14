@@ -1,4 +1,5 @@
 import logging
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,25 @@ def _reset_app_logger() -> logging.Logger:
 class LoggingSetupTests(unittest.TestCase):
     def tearDown(self):
         _reset_app_logger()
+
+    def test_environment_log_path_and_explicit_override_are_isolated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ci_path = Path(directory) / 'ci-output' / 'backend-test.log'
+            explicit_path = Path(directory) / 'isolated-test.log'
+            _reset_app_logger()
+            try:
+                with patch.dict(os.environ, {'BACKEND_LOG': str(ci_path)}):
+                    self.assertEqual(setup_logging(), ci_path)
+                    logging.getLogger('app').info('CI log marker')
+                    _reset_app_logger()
+                    self.assertEqual(setup_logging(explicit_path), explicit_path)
+                    logging.getLogger('app').info('isolated log marker')
+                    _reset_app_logger()
+                self.assertIn('CI log marker', ci_path.read_text(encoding='utf-8'))
+                self.assertNotIn('isolated log marker', ci_path.read_text(encoding='utf-8'))
+                self.assertIn('isolated log marker', explicit_path.read_text(encoding='utf-8'))
+            finally:
+                _reset_app_logger()
 
     def test_writes_app_info_to_backend_log(self):
         with tempfile.TemporaryDirectory() as directory:
