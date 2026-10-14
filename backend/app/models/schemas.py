@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 
 class BlockType(str, Enum):
@@ -55,6 +55,8 @@ class TranslatedBlock(BaseModel):
 
 
 class DocumentMeta(BaseModel):
+    selected_pages: Optional[list[int]] = None
+    protected_terms: list[str] = Field(default_factory=list)
     doc_id: str
     filename: str
     page_count: int
@@ -73,12 +75,14 @@ class DocumentMeta(BaseModel):
 
 
 class TranslateRequest(BaseModel):
+    pages: Optional[list[StrictInt]] = None
     source_lang: str = "en"
     target_lang: str = "zh"
     repair_only: bool = False
 
 
 class LLMConfig(BaseModel):
+    protected_terms: list[str] = Field(default_factory=list)
     provider: str = "deepseek"
     model: str = "deepseek-flash"
     api_key: str = ""

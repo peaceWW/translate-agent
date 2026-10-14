@@ -8,8 +8,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    database_url: str = ""
+    storage_backend: str = Field(default="local", pattern="^(local|s3)$")
+    s3_endpoint_url: str = ""
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
+    s3_bucket: str = "academic-translate-files"
+    s3_region: str = "us-east-1"
+
     host: str = "0.0.0.0"
-    port: int = 8080
+    port: int = 9010
     data_dir: Path = Path("./data")
 
     deepseek_api_key: str = "sk-08d6edbd8917497bb470a914c35f80a8"

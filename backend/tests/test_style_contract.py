@@ -3,6 +3,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+import unicodedata
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -77,7 +78,7 @@ class StyleContractTests(unittest.TestCase):
                 self.assertGreaterEqual(spare, 0)
                 self.assertEqual(scale, 1)
             words = page.get_text('words')
-            starts = [w[0] for w in words if w[4] == 'Definition']
+            starts = [w[0] for w in words if unicodedata.normalize('NFKC', w[4]) == 'Definition']
             self.assertEqual(len(starts), 3)
             self.assertLess(max(starts)-min(starts), .01)
             self.assertAlmostEqual(starts[0], 145, delta=.2)

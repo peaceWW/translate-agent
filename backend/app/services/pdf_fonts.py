@@ -10,6 +10,8 @@ from pathlib import Path
 import logging
 import os
 import sys
+import hashlib
+import unicodedata
 
 import fitz
 
@@ -48,16 +50,52 @@ def _candidate_bold() -> list[Path]:
     ]
 
 
-def _extract_ttc_face(src: Path, dest: Path, face_index: int = 0) -> None:
+def _extract_ttc_face(src: Path, dest: Path, face_index: int | None = None) -> None:
     """Write one face from a TTC as a standalone TTF for MuPDF Archive."""
     from fontTools.ttLib import TTCollection
 
-    collection = TTCollection(str(src))
-    if face_index >= len(collection.fonts):
-        face_index = 0
-    font = collection.fonts[face_index]
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    font.save(str(dest))
+    collection = TTCollection(str(src), lazy=True)
+    try:
+        if face_index is None:
+            face_index = next((i for i, font in enumerate(collection.fonts)
+                               if 'cjksc' in (font['name'].getDebugName(6) or '').lower()), 0)
+        if face_index >= len(collection.fonts):
+            face_index = 0
+        font = collection.fonts[face_index]
+        cmap = font.getBestCmap()
+        # Noto's localized digit alternates have no Unicode cmap entries.
+        # MuPDF otherwise emits private-use characters when copying field values.
+        if 'GSUB' in font:
+            gsub = font['GSUB'].table
+            digits = {cmap.get(ord(c)) for c in '0123456789'}
+            mapped = set(cmap.values())
+            for feature in gsub.FeatureList.FeatureRecord:
+                if feature.FeatureTag != 'locl':
+                    continue
+                for index in feature.Feature.LookupListIndex:
+                    for subtable in gsub.LookupList.Lookup[index].SubTable:
+                        mapping = getattr(subtable, 'mapping', {})
+                        for glyph in digits & mapping.keys():
+                            if mapping[glyph] not in mapped:
+                                del mapping[glyph]
+        # Duplicate CJK compatibility mappings can make MuPDF's ToUnicode map
+        # prefer e.g. U+F9CA over the source U+6D41. Keep the canonical mapping.
+        for table in font['cmap'].tables:
+            if not table.isUnicode():
+                continue
+            for code, glyph in list(table.cmap.items()):
+                if code in (0xAD, 0x2011) and table.cmap.get(ord('-')) == glyph:
+                    del table.cmap[code]
+                    continue
+                if not (0xF900 <= code <= 0xFAFF or 0x2F800 <= code <= 0x2FA1F):
+                    continue
+                canonical = unicodedata.normalize('NFKC', chr(code))
+                if len(canonical) == 1 and ord(canonical) != code and table.cmap.get(ord(canonical)) == glyph:
+                    del table.cmap[code]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        font.save(str(dest))
+    finally:
+        collection.close()
 
 
 def _materialize_face(src: Path, dest: Path) -> Path:
@@ -66,7 +104,7 @@ def _materialize_face(src: Path, dest: Path) -> Path:
     suffix = src.suffix.lower()
     dest.parent.mkdir(parents=True, exist_ok=True)
     if suffix == ".ttc":
-        _extract_ttc_face(src, dest, 0)
+        _extract_ttc_face(src, dest)
     else:
         dest.write_bytes(src.read_bytes())
     return dest
@@ -75,6 +113,23 @@ def _materialize_face(src: Path, dest: Path) -> Path:
 @lru_cache(maxsize=2)
 def resolve_cjk_font_files(profile: str = "yahei") -> tuple[Path, Path | None]:
     """Return (regular_ttf, bold_ttf_or_None) under the app font-cache."""
+    # Deployment can supply portable font files without Windows Fonts.
+    prefix = 'CJK_SERIF' if profile == 'simsun' else 'CJK_SANS'
+    configured = os.environ.get(prefix + '_REGULAR')
+    if configured:
+        regular = Path(configured)
+        bold = Path(os.environ.get(prefix + '_BOLD', configured))
+        if not regular.is_file() or not bold.is_file():
+            raise FileNotFoundError(f'{prefix} font files are missing')
+        def materialize_configured(path: Path) -> Path:
+            if path.suffix.lower() != '.ttc':
+                return path
+            stat = path.stat()
+            key = hashlib.sha256(f'sc-v2:{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()[:20]
+            cache = get_settings().data_dir / 'font-cache' / 'cjk' / f'{key}.ttf'
+            return _materialize_face(path, cache)
+        regular, bold = materialize_configured(regular), materialize_configured(bold)
+        return regular, bold
     cache = get_settings().data_dir / "font-cache" / "cjk"
     cache.mkdir(parents=True, exist_ok=True)
     if profile not in {"yahei", "simsun"}:

@@ -3,9 +3,10 @@ from __future__ import annotations
 from typing import Optional, Literal
 from functools import lru_cache
 import re
+import asyncio
 import fitz
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, Query
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, Query, Depends, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
@@ -14,23 +15,36 @@ from app.services.pdf_runtime import serialized_pdf
 from app.services.pdf_composer import LAYOUT_VERSION
 from app.models.schemas import ChatRequest, TranslateRequest
 
-router = APIRouter(prefix="/api/documents", tags=["documents"])
+from app.services.accounts import (document_access, current_user, require_owner, engine,
+                                   owned, user_config, term_snapshot)
+from sqlalchemy import select, delete
+router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(document_access)])
 
 
 @router.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(request: Request, file: UploadFile = File(...)):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "仅支持 PDF 文件")
     content = await file.read()
     if len(content) > 100 * 1024 * 1024:
         raise HTTPException(400, "文件不能超过 100MB")
-    meta = await document_agent.save_upload(file.filename, content)
+    meta = await document_agent.save_upload(file.filename, content, current_user(request)['id'])
+    if document_agent.object_files.enabled:
+        return meta
+    try:
+        with engine().begin() as db:
+            db.execute(owned.insert().values(doc_id=meta.doc_id, user_id=current_user(request)['id']))
+    except Exception:
+        document_agent.delete_doc(meta.doc_id)
+        raise
     return meta
 
 
 @router.get("")
-async def list_documents():
-    return document_agent.list_docs()
+async def list_documents(request: Request):
+    with engine().connect() as db:
+        ids = set(db.execute(select(owned.c.doc_id).where(owned.c.user_id==current_user(request)['id'])).scalars())
+    return [m for m in document_agent.list_docs() if m.doc_id in ids]
 
 
 @router.get("/{doc_id}")
@@ -47,7 +61,11 @@ async def delete_document(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
-    document_agent.delete_doc(doc_id)
+    if meta.status in {'queued','parsing','annotating','translating','qa','composing'}:
+        raise HTTPException(409, '翻译正在运行，请完成后删除')
+    await asyncio.to_thread(document_agent.delete_doc, doc_id)
+    with engine().begin() as db:
+        db.execute(delete(owned).where(owned.c.doc_id==doc_id))
     return {"ok": True, "doc_id": doc_id}
 
 
@@ -62,14 +80,15 @@ async def get_progress(doc_id: str):
 
 
 @router.post("/{doc_id}/translate")
-async def translate_document(doc_id: str, req: TranslateRequest, background_tasks: BackgroundTasks):
+async def translate_document(doc_id: str, req: TranslateRequest, background_tasks: BackgroundTasks, request: Request):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
 
     if meta.status in {"queued", "parsing", "annotating", "translating", "qa", "composing"}:
         raise HTTPException(409, "该文档正在翻译，请等待完成")
-    config = document_agent.llm.load_config().model_copy(deep=True)
+    config = user_config(current_user(request)['id']).model_copy(deep=True)
+    config.protected_terms = term_snapshot(current_user(request)['id'])
 
     try:
         run_id = document_agent.begin_translation(doc_id, req, config)
@@ -107,7 +126,7 @@ async def get_result(doc_id: str):
 
 @router.get("/{doc_id}/source.pdf")
 async def download_source(doc_id: str):
-    path = document_agent.source_pdf_path(doc_id)
+    path = await asyncio.to_thread(document_agent.source_pdf_path, doc_id)
     if not path.exists():
         raise HTTPException(404, "源文件不存在")
     return FileResponse(path, media_type="application/pdf", filename="source.pdf")
@@ -119,6 +138,8 @@ async def download_translated(doc_id: str):
     if not meta or meta.status != "completed" or not meta.output_ready:
         raise HTTPException(404, "当前任务的译文 PDF 尚未生成")
     path = document_agent.output_pdf_path(doc_id)
+    if document_agent.object_files.enabled:
+        path = await asyncio.to_thread(document_agent.object_files.materialize, doc_id, path, 'translated')
     if not path.exists():
         raise HTTPException(404, "译文 PDF 尚未生成")
     original = re.split(r'[/\\]', meta.filename)[-1]
@@ -134,13 +155,14 @@ class RetranslateBody(BaseModel):
 
 
 @router.post("/{doc_id}/blocks/{source_id}/retranslate")
-async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody):
+async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody, request: Request):
     tb = await document_agent.retranslate_block(
         doc_id,
         source_id,
         source_lang=body.source_lang,
         target_lang=body.target_lang,
         manual_text=body.manual_text,
+        config=user_config(current_user(request)["id"]),
     )
     if not tb:
         raise HTTPException(404, "块不存在或尚未翻译")
@@ -148,10 +170,11 @@ async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody):
 
 
 @router.post("/chat")
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, request: Request):
+    require_owner(current_user(request)['id'], req.doc_id)
     if not document_agent.get_meta(req.doc_id):
         raise HTTPException(404, "文档不存在")
-    return await document_agent.chat(req)
+    return await document_agent.chat(req, config=user_config(current_user(request)["id"]))
 
 
 @router.post("/{doc_id}/rebuild-layout")
@@ -205,6 +228,8 @@ def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"
             raise HTTPException(409, "翻译任务已更新，请刷新页面")
         if meta.status == "completed" and meta.output_ready:
             path = document_agent.output_pdf_path(doc_id)
+            if document_agent.object_files.enabled:
+                path = document_agent.object_files.materialize(doc_id, path, 'translated')
         elif meta.translation_run_id and page_number in meta.completed_pages:
             path = document_agent.page_pdf_path(doc_id, page_number)
             render_number = 1

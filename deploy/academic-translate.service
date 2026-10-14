@@ -1,0 +1,30 @@
+[Unit]
+Description=AcademicTranslate Agent API and Web (9010)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/data/jenkins/academic-translate/current/backend/app/web.py
+
+[Service]
+Type=simple
+User=jenkins
+Group=jenkins
+WorkingDirectory=/data/jenkins/academic-translate/current/backend
+EnvironmentFile=/data/jenkins/academic-translate/shared/backend.env
+Environment=DATA_DIR=/data/jenkins/academic-translate/shared/data
+Environment=FRONTEND_DIST=/data/jenkins/academic-translate/current/frontend/dist
+Environment=BACKEND_LOG=/data/jenkins/academic-translate/shared/logs/backend.log
+Environment=CJK_SANS_REGULAR=/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc
+Environment=CJK_SANS_BOLD=/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc
+Environment=CJK_SERIF_REGULAR=/usr/share/fonts/google-noto-cjk/NotoSerifCJK-Regular.ttc
+Environment=CJK_SERIF_BOLD=/usr/share/fonts/google-noto-cjk/NotoSerifCJK-Bold.ttc
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/data/jenkins/academic-translate/current/.venv/bin/python -m uvicorn app.web:app --host 0.0.0.0 --port 9010 --workers 1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=300
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

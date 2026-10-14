@@ -55,7 +55,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent.structured = SimpleNamespace(translate_page_units=structured)
 
     async def begin(self):
-        task = asyncio.create_task(self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig()))
+        task = asyncio.create_task(self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig(model='mock-text', provider='custom', base_url='http://mock')))
         try:
             await asyncio.wait_for(self.entered_second.wait(), 10)
             async def published():
@@ -130,7 +130,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered.get_meta(self.doc_id).completed_pages, [1])
         with patch.object(documents, 'document_agent', recovered):
             self.assertEqual(documents.preview_page(self.doc_id, 1, 'target', 1.0).status_code, 200)
-        self.agent.begin_translation(self.doc_id, TranslateRequest(), LLMConfig())
+        self.agent.begin_translation(self.doc_id, TranslateRequest(), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
         self.assertNotEqual(meta.translation_run_id, old_run)
         self.assertEqual(meta.completed_pages, [])
         self.assertEqual(self.agent.get_result(self.doc_id).blocks, [])
@@ -158,7 +158,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repair_only_reuses_valid_blocks_and_retries_unchanged(self):
         self.continue_second.set()
-        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig())
+        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
         result.blocks[1].translated_text = result.blocks[1].source_text
         self.agent._save_result(result)
         called = []
@@ -167,7 +167,7 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
             called.extend(b.source_id for b in blocks if b.translate)
             return await original(blocks, **kwargs)
         self.agent.structured.translate_page_units = track
-        repaired = await self.agent.run_translation(self.doc_id, TranslateRequest(repair_only=True), LLMConfig())
+        repaired = await self.agent.run_translation(self.doc_id, TranslateRequest(repair_only=True), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
         self.assertEqual(called, ['p2'])
         self.assertEqual(len(repaired.blocks), 3)
         self.assertEqual(repaired.blocks[1].qa['translation_status'], 'translated')
@@ -196,12 +196,27 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
             calls.extend(b.source_id for b in blocks if b.translate)
             return await original(blocks, **kwargs)
         self.agent.structured.translate_page_units = track
-        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig())
+        result = await self.agent.run_translation(self.doc_id, TranslateRequest(), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
         self.assertEqual(calls, ['p1'])
         self.assertEqual(result.blocks[1].source_id, 'p2')
         self.assertEqual(result.blocks[1].page, 2)
         self.assertTrue(result.blocks[1].qa['cached_translation'])
         self.assertEqual(result.blocks[0].translated_text, result.blocks[1].translated_text)
+
+    async def test_selected_pages_skip_models_and_preserve_unselected_pixels(self):
+        calls=[]
+        original=self.agent.structured.translate_page_units
+        async def track(blocks, **kwargs):
+            calls.extend(b.page for b in blocks if b.translate)
+            return await original(blocks, **kwargs)
+        self.agent.structured.translate_page_units=track
+        await self.agent.run_translation(self.doc_id, TranslateRequest(pages=[1]), LLMConfig(model='mock-text', provider='custom', base_url='http://mock'))
+        self.assertEqual(calls,[1])
+        self.assertFalse(self.entered_second.is_set())
+        with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, fitz.open(self.agent.output_pdf_path(self.doc_id)) as target:
+            self.assertEqual(len(target),3)
+            for page in (1,2):
+                self.assertEqual(source[page].get_pixmap().samples,target[page].get_pixmap().samples)
 
 
 if __name__ == '__main__':

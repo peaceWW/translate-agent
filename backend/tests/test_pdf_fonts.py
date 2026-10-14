@@ -68,7 +68,7 @@ class PdfFontsTests(unittest.TestCase):
                 font_blob = " ".join(str(f) for f in fonts).lower()
                 # Embedded face should be our YaHei materialization / CJK family, not a random serif scramble.
                 self.assertTrue(
-                    any(k in font_blob for k in ("yahei", "microsoft", "msyh", "translatecjk", "hei")),
+                    any(k in font_blob for k in ("yahei", "microsoft", "msyh", "translatecjk", "hei", "noto sans cjk sc")),
                     fonts,
                 )
 
