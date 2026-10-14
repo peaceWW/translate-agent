@@ -2,14 +2,14 @@
 
 面向学术论文和技术手册的 PDF 翻译工作台。系统结合原生 PDF 坐标、页面图像和大语言模型翻译，在原文页面上回填译文，并提供逐页预览、双语对照和 PDF 导出。目前主要面向英文到中文的文档翻译。
 
-> 架构核对日期：2026-10-14。先按 senior-architect 核对代码、依赖清单、启动脚本和 ADR，再按 software-architect 复核职责与依赖。本文描述当前工作区实现；部署环境是否已安装该版本需另行确认。P1/P2 已按 ADR-0004 完成一轮渐进修复，当前状态见文末；P0 保持原状。
+> 架构核对日期：2026-10-14。先按 senior-architect 核对代码、依赖清单、启动脚本和 ADR，再按 software-architect 复核职责与依赖。本文描述当前工作区实现；部署环境是否已安装该版本需另行确认。P1/P2 已按 ADR-0004 完成一轮渐进修复，当前状态见文末；服务端凭据保持原状；后续按明确要求对全部账户强制使用 DeepSeek。
 
 ## 个人空间与自定义翻译
 
 - 注册/登录后只显示本人上传文档；预览、下载、结果和删除接口均检查归属。
 - 上传不再自动翻译；详情页支持页码范围（如 `1-3,5,8-10`），未选页保留此前译文，没有译文的页面显示原文。
 - “我的术语库”支持新增、编辑、删除不翻译的词汇，任务启动时固定快照。
-- 用户自定义模型配置保存在个人账户下；DeepSeek 角色另受服务端固定预设归一化控制，具体见“配置说明”。
+- 所有账户的推理、翻译和视觉模型统一固定为 DeepSeek，具体见“配置说明”。
 - 删除会移除原文、译文及相关页面文件；正在处理的任务不可删除。
 - 账户及权限使用 MySQL（DATABASE_URL），开发可使用 SQLite；旧文档默认无归属、不可见。
 
@@ -283,7 +283,7 @@ npm run dev
 
 ## 配置说明
 
-个人自定义配置通过界面保存在 `personal_model_configs`；查询、兼容接口 `/config/raw` 和保存响应均遮蔽密钥。新账户初始化为 DeepSeek 固定预设，推理、翻译和视觉角色均为 `deepseek-flash`，输出上限为 `16384`，每个账户独立保存。已有个人配置不被默认值覆盖；若账户曾保存通义千问配置，可在模型配置页选择 DeepSeek 预设后保存以恢复。服务端 `LLMService.normalize_config()` 对 DeepSeek 模型、域名或 provider 命中的角色仍应用固定预设；该既有 P0 行为没有修改。其他模型按个人配置连接。
+所有账户统一使用服务端固定的 DeepSeek 配置：推理、翻译、视觉均为 `deepseek-flash`，地址为 `https://api.deepseek.com/v1`，输出上限 `16384`。前端不再提供其他模型选项，后端对读取、保存及实际调用统一强制归一化；旧个人模型、地址和密钥不能覆盖服务端预设。服务启动时重置数据库中全部账户配置，并补齐缺失记录；也可在 `backend/` 运行 `python -m scripts.reset_models` 立即执行重置。查询及保存响应仍遮蔽密钥。
 
 当前 `core/config.py` 存在非空的硬编码 DeepSeek 密钥默认值；本文不复制其内容。`DEEPSEEK_API_KEY` 可由环境覆盖，但移除源码凭据仍是待实施的 P0 建议。翻译方式可显式设置为 `text` 或 `vision`；`auto` 保留按模型名判断的兼容逻辑。服务端是否实际支持图片输入需用目标服务验证。采样温度由请求代码固定，不提供温度配置项。
 
@@ -422,7 +422,7 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 
 | 优先级 | 原问题 | 当前修复与代码证据 | 验证与剩余边界 |
 | --- | --- | --- | --- |
-| P0 | 硬编码服务端凭据与固定预设 | **未修改**：[core/config.py](backend/app/core/config.py)、[llm.py](backend/app/services/llm.py) 的凭据和 DeepSeek 归一化保持原状 | 单独保留凭据治理建议；不在本次 P1/P2 范围内 |
+| P0 | 硬编码服务端凭据与固定预设 | **凭据未改，策略已统一**：[core/config.py](backend/app/core/config.py)、[llm.py](backend/app/services/llm.py) 的凭据保持原状；后续按要求将 DeepSeek 归一化扩展为所有账户强制执行 | 单独保留凭据治理建议；不在本次 P1/P2 范围内 |
 | P1 | 中断任务停留运行态、重复执行与多进程写入 | [TaskRepository/WorkspaceLease](backend/app/services/task_repository.py) + [启动生命周期](backend/app/main.py)；恢复中断态、保留有效已发布页、拒绝重复任务和旧 run_id 写入 | 覆盖中断、无效页、重复执行、旧版本及跨进程锁；不自动续跑模型，不支持多 worker |
 | P1 | 文件、任务及 OSS 发布状态不一致 | 索引/布局/结果使用临时文件、fsync、原子替换；先落盘页与结果再发布索引；启动时校验结果运行版本；对象 pending/active/deleting 状态保留可重试记录 | 写盘失败不破坏上一快照；恢复会保守拒绝未完成发布，不承诺跨存储事务 |
 | P1 | 同步 OSS 阻塞 async 路由 | [UploadCoordinator/FilePublication](backend/app/services/file_publication.py) 分离网络与状态；HTTP/翻译在线程上传，完成后校验 run_id；取消等待仍保护在途上传 | 慢上传时健康请求可响应；上传期间拒绝翻译/删除/重排，失败可重试；S3 完整读回校验仍保留 |

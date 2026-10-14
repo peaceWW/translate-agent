@@ -1,9 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from app.models.schemas import LLMConfig
-from app.core.config import get_settings
 from app.services.llm import LLMService
 from app.api.auth import current_user
-from app.services.accounts import user_config, save_user_config, QWEN_URL
+from app.services.accounts import user_config, save_user_config
 
 router = APIRouter(prefix='/api/llm', tags=['personal models'], dependencies=[Depends(current_user)])
 service = LLMService()
@@ -44,11 +43,6 @@ def resolve(config, user):
         if getattr(cfg, key) == '****':
             setattr(cfg, key, getattr(current, key))
     cfg = service.normalize_config(cfg)
-    # Prevent reuse of the system key at a user-chosen endpoint.
-    default_key = get_settings().default_qwen_api_key
-    for effective in (cfg, cfg.effective_translation_config(), cfg.effective_vision_config()):
-        if default_key and effective.api_key == default_key and effective.base_url.rstrip('/') != QWEN_URL:
-            raise HTTPException(400, '切换服务地址后请填写该服务的个人 API Key，系统默认 Key 仅用于通义千问。')
     cfg.protected_terms = []
     return cfg
 

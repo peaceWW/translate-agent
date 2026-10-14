@@ -21,34 +21,22 @@ const defaultConfig: LLMConfig = {
 
 const presets = [
   { label: 'DeepSeek', provider: 'deepseek', model: 'deepseek-flash', base_url: 'https://api.deepseek.com/v1' },
-  { label: '智谱 GLM-4', provider: 'zhipu', model: 'glm-4-plus', base_url: 'https://open.bigmodel.cn/api/paas/v4' },
-  { label: 'Kimi (Moonshot)', provider: 'moonshot', model: 'moonshot-v1-8k', base_url: 'https://api.moonshot.cn/v1' },
-  { label: '通义千问', provider: 'qwen', model: 'qwen-plus', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
-  { label: '自定义 OpenAI 兼容', provider: 'custom', model: 'custom-model', base_url: 'http://localhost:11434/v1' },
 ]
 
 const translationPresets = [
-  { label: '与推理模型相同', translation_model: '', translation_base_url: '' },
-  { label: '通义千问 MT', translation_model: 'qwen-mt-plus', translation_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
   { label: 'DeepSeek', translation_model: 'deepseek-flash', translation_base_url: 'https://api.deepseek.com/v1' },
-  { label: '智谱 GLM-4', translation_model: 'glm-4-plus', translation_base_url: 'https://open.bigmodel.cn/api/paas/v4' },
-  { label: 'Kimi', translation_model: 'moonshot-v1-8k', translation_base_url: 'https://api.moonshot.cn/v1' },
 ]
 
 const visionPresets = [
   { label: 'DeepSeek', vision_model: 'deepseek-flash', vision_base_url: 'https://api.deepseek.com/v1' },
-  { label: '与推理模型相同', vision_model: '', vision_base_url: '' },
-  { label: '通义千问 VL', vision_model: 'qwen-vl-max', vision_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
-  { label: 'GPT-4o', vision_model: 'gpt-4o', vision_base_url: 'https://api.openai.com/v1' },
-  { label: '智谱 GLM-4V', vision_model: 'glm-4v-plus', vision_base_url: 'https://open.bigmodel.cn/api/paas/v4' },
 ]
 
 export default function ModelsPage() {
   const [config, setConfig] = useState<LLMConfig>(defaultConfig)
   const [deepseek, setDeepseek] = useState<LLMConfig>(defaultConfig)
-  const locked = config.provider.trim().toLowerCase() === 'deepseek'
-  const translationLocked = config.translation_model.toLowerCase().startsWith('deepseek')
-  const visionLocked = (config.vision_model ?? '').toLowerCase().startsWith('deepseek')
+  const locked = true
+  const translationLocked = true
+  const visionLocked = true
   const [message, setMessage] = useState('')
   const [ok, setOk] = useState<boolean | null>(null)
   const [busy, setBusy] = useState(false)
@@ -106,13 +94,13 @@ export default function ModelsPage() {
         <header className="page-header">
         <div>
           <h1>模型配置</h1>
-          <p className="muted">配置仅属于当前账户，保存到数据库后持续生效。新账户默认使用 DeepSeek。</p>
+          <p className="muted">所有账户统一使用服务端固定的 DeepSeek 配置，模型与密钥不可修改。</p>
         </div>
       </header>
 
       <fieldset className="config-card card" disabled={busy || !loaded} style={{ minWidth: 0, width: '100%' }}>
         <div className="strict-note"><strong>学术严谨模式 · 固定启用</strong><p>忠实翻译，不增删论点；保留数字、公式、单位和引用。采样参数由系统固定，任务启动后锁定模型。</p></div>
-        <p className="muted">DeepSeek 为默认只读预设，推理、文本和视觉均使用 deepseek-flash。可选择其他模型并编辑配置。</p>
+        <p className="muted">DeepSeek 为默认只读预设，推理、文本和视觉均使用 deepseek-flash。所有账户均固定使用此预设。</p>
         <label>快捷预设</label>
         <div className="preset-row">
           {presets.map((p) => (
@@ -155,7 +143,7 @@ export default function ModelsPage() {
               type="password"
               readOnly={locked} value={config.api_key}
               onChange={(e) => setConfig({ ...config, api_key: e.target.value })}
-              placeholder="输入个人 API Key；已有密钥显示为 ****"
+              placeholder="密钥由服务端统一配置"
             />
           </label>
           <label>
@@ -179,7 +167,7 @@ export default function ModelsPage() {
         <div style={{ marginTop: 24, paddingTop: 20, borderTop: '1px solid var(--line)' }}>
           <h3 style={{ margin: '0 0 4px' }}>翻译专用模型</h3>
           <p className="muted small" style={{ margin: '0 0 12px' }}>
-            专用翻译模型（如 qwen-mt-plus）针对翻译优化，速度更快、准确度更高。页面修复和文档问答仍使用上方的推理模型。留空则与推理模型相同。
+            文本翻译固定使用 deepseek-flash。页面修复和文档问答也使用 DeepSeek。
           </p>
           <label>快捷预设</label>
           <div className="preset-row">
@@ -232,7 +220,7 @@ export default function ModelsPage() {
         <div style={{ marginTop: 24, paddingTop: 20, borderTop: '1px solid var(--line)' }}>
           <h3 style={{ margin: '0 0 4px' }}>视觉翻译模型</h3>
           <p className="muted small" style={{ margin: '0 0 12px' }}>
-            页级视觉翻译主路径：整页截图 + 区块对齐。配置 VL 模型（如 qwen-vl-max / gpt-4o）后启用；未配置时回退文本翻译。
+            页面图像翻译固定使用 deepseek-flash；可通过上方翻译方式选择文本或页面图像翻译。
           </p>
           <label>快捷预设</label>
           <div className="preset-row">
@@ -259,7 +247,7 @@ export default function ModelsPage() {
               <input
                 readOnly={visionLocked} value={config.vision_model ?? ''}
                 onChange={(e) => setConfig({ ...config, vision_model: e.target.value })}
-                placeholder="如 qwen-vl-max，留空则按主模型名猜测"
+                placeholder="固定为 deepseek-flash"
               />
             </label>
             <label>

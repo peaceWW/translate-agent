@@ -23,9 +23,6 @@ def term_snapshot(user_id):
     return repository().term_snapshot(user_id)
 
 
-QWEN_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-
-
 def default_user_config():
     from app.services.llm import LLMService
     return LLMService().deepseek_config()
@@ -34,8 +31,17 @@ def default_user_config():
 def user_config(user_id):
     from app.models.schemas import LLMConfig
     value = repository().get_or_create_model_config(user_id, lambda: default_user_config().model_dump_json())
-    return LLMConfig.model_validate_json(value)
+    from app.services.llm import LLMService
+    cfg = LLMService().normalize_config(LLMConfig.model_validate_json(value))
+    if cfg.model_dump_json() != value:
+        repository().save_model_config(user_id, cfg.model_dump_json())
+    return cfg
 
 
 def save_user_config(user_id, cfg):
-    repository().save_model_config(user_id, cfg.model_dump_json())
+    from app.services.llm import LLMService
+    repository().save_model_config(user_id, LLMService().normalize_config(cfg).model_dump_json())
+
+
+def reset_all_model_configs():
+    return repository().reset_all_model_configs(default_user_config().model_dump_json())

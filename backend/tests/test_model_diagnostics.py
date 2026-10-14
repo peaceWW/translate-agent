@@ -17,9 +17,9 @@ class ModelDiagnosticsTests(unittest.TestCase):
         with patch.object(service, 'chat', AsyncMock(return_value='连接成功')) as text, patch.object(service, 'chat_with_images', AsyncMock(return_value='red')) as vision:
             result = asyncio.run(service.test_connection(cfg))
         self.assertTrue(result['ok'])
-        self.assertEqual([call.kwargs['config'].model for call in text.call_args_list], ['reason', 'translate'])
-        self.assertEqual(text.call_args_list[1].kwargs['config'].api_key, 'translate-key')
-        self.assertEqual(vision.call_args.kwargs['config'].api_key, 'vision-key')
+        self.assertEqual([call.kwargs['config'].model for call in text.call_args_list], ['deepseek-flash', 'deepseek-flash'])
+        self.assertTrue(text.call_args_list[1].kwargs['config'].api_key == service.settings.deepseek_api_key)
+        self.assertTrue(vision.call_args.kwargs['config'].api_key == service.settings.deepseek_api_key)
         self.assertTrue(vision.call_args.args[1][0].startswith(b'\x89PNG'))
         self.assertEqual(len(result['checks']), 3)
 

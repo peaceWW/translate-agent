@@ -105,43 +105,33 @@ class PrivacyTests(unittest.TestCase):
         apply_terms([b],{2},[])
         self.assertFalse(b.translate)
 
-    def test_saved_qwen_models_persist_and_remain_private_after_reconnect(self):
-        defaults = Settings(default_qwen_api_key='test-default-key', deepseek_api_key='test-fixed-key')
-        cfg = LLMConfig(provider='qwen', model='qwen-plus', base_url=accounts.QWEN_URL,
-                        api_key='test-default-key', vision_model='qwen-vl-max')
+    def test_all_accounts_reset_including_missing_corrupt_and_custom_configs(self):
+        import json
+        defaults = Settings(deepseek_api_key='test-fixed-key')
         with self.db.connect() as db:
             user_ids = list(db.execute(select(accounts.users.c.id)).scalars())
-        for user_id in user_ids:
-            accounts.save_user_config(user_id, cfg)
-        with patch('app.api.llm.get_settings',return_value=defaults), patch('app.api.llm.service.settings', defaults):
-            a=self.a.get('/api/llm/config').json()
-            b=self.b.get('/api/llm/config').json()
-            self.assertEqual((a['provider'],a['model'],a['vision_model']),('qwen','qwen-plus','qwen-vl-max'))
-            self.assertEqual(a['api_key'],'****')
-            a['model']='personal-model'
-            r=self.a.put('/api/llm/config',json=a)
-            self.assertEqual(r.status_code,200,r.text)
-            self.assertNotIn('test-default-key',r.text)
-            self.assertNotIn('test-default-key',self.a.get('/api/llm/config/raw').text)
+        with self.db.begin() as db:
+            db.execute(accounts.configs.insert().values(user_id=user_ids[0], value='{broken json'))
+        with patch('app.services.llm.get_settings', return_value=defaults), patch('app.api.llm.service.settings', defaults):
+            self.assertEqual(accounts.reset_all_model_configs(), 2)
+            self.assertEqual(accounts.reset_all_model_configs(), 2)
             with self.db.connect() as db:
-                rows=list(db.execute(select(accounts.configs.c.value)).scalars())
-            self.assertEqual(len(rows),2)
-            self.assertTrue(all('test-default-key' in row for row in rows))
-            self.db.dispose()  # Reopen from disk, not an in-memory account/config cache.
-            self.assertEqual(self.a.get('/api/llm/config').json()['model'],'personal-model')
-            self.assertEqual(self.b.get('/api/llm/config').json()['model'],b['model'])
-            for field in ('base_url','translation_base_url','vision_base_url'):
-                bad=dict(a);bad[field]='https://untrusted.example/v1'
-                if field=='translation_base_url':bad['translation_model']='other-model'
-                self.assertEqual(self.a.put('/api/llm/config',json=bad).status_code,400)
-            a['api_key']='personal-secret'
-            a['base_url']='https://personal.example/v1'
-            self.assertEqual(self.a.put('/api/llm/config',json=a).status_code,200)
-            self.assertEqual(self.b.get('/api/llm/config').json()['base_url'],accounts.QWEN_URL)
-            preset = self.b.get('/api/llm/preset/deepseek').json()
-            self.assertEqual(self.b.put('/api/llm/config', json=preset).status_code, 200)
-            self.assertEqual(self.b.get('/api/llm/config').json()['model'], 'deepseek-flash')
-            self.assertEqual(TestClient(app).get('/api/llm/config').status_code,401)
+                rows = list(db.execute(select(accounts.configs.c.value)).scalars())
+            self.assertEqual(len(rows), 2)
+            for raw in rows:
+                cfg = json.loads(raw)
+                self.assertEqual(cfg['provider'], 'deepseek')
+                for prefix in ('', 'translation_', 'vision_'):
+                    self.assertEqual(cfg[prefix + 'model'], 'deepseek-flash')
+                    self.assertEqual(cfg[prefix + 'api_key'], 'test-fixed-key')
+            custom = LLMConfig(provider='qwen', model='qwen-plus', base_url='https://other.example/v1', api_key='other-key')
+            response = self.a.put('/api/llm/config', json=custom.model_dump())
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['model'], 'deepseek-flash')
+            self.assertNotIn('test-fixed-key', response.text)
+            self.db.dispose()
+            for client in (self.a, self.b):
+                self.assertEqual(client.get('/api/llm/config').json()['model'], 'deepseek-flash')
 
     def test_new_account_and_preset_restore_use_deepseek_for_all_roles(self):
         defaults = Settings(deepseek_api_key='test-deepseek-fixed')
@@ -160,7 +150,7 @@ class PrivacyTests(unittest.TestCase):
             custom = LLMConfig(provider='custom', model='custom-text', base_url='https://custom.example/v1',
                                api_key='personal-secret', translation_mode='text')
             self.assertEqual(self.a.put('/api/llm/config', json=custom.model_dump()).status_code, 200)
-            self.assertEqual(self.a.get('/api/llm/config').json()['model'], 'custom-text')
+            self.assertEqual(self.a.get('/api/llm/config').json()['model'], 'deepseek-flash')
             preset = self.a.get('/api/llm/preset/deepseek').json()
             self.assertEqual(self.a.put('/api/llm/config', json=preset).status_code, 200)
             self.db.dispose()

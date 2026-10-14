@@ -20,7 +20,7 @@ class TranslationReliabilityTests(unittest.TestCase):
             result = asyncio.run(service.chat('text', config=LLMConfig(model='snapshot-model', provider='custom', base_url='http://mock'), temperature=1))
         self.assertEqual(result, '译文')
         self.assertEqual(create.call_args.kwargs['temperature'], 0)
-        self.assertEqual(create.call_args.kwargs['model'], 'snapshot-model')
+        self.assertEqual(create.call_args.kwargs['model'], 'deepseek-flash')
 
     def test_incomplete_and_empty_responses_fail(self):
         for finish, content in [('length', 'partial'), ('stop', ''), ('content_filter', None)]:

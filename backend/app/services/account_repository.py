@@ -81,6 +81,17 @@ class AccountRepository:
                 db.execute(configs.insert().values(user_id=user_id, value=value))
             return value
 
+    def reset_all_model_configs(self, value):
+        """Reset every existing config and initialize accounts without a config atomically."""
+        with self.engine().begin() as db:
+            user_ids = set(db.execute(select(users.c.id).with_for_update()).scalars())
+            configured = set(db.execute(select(configs.c.user_id)).scalars())
+            db.execute(update(configs).values(value=value))
+            missing = user_ids - configured
+            if missing:
+                db.execute(configs.insert(), [dict(user_id=user_id, value=value) for user_id in missing])
+            return len(user_ids | configured)
+
     def list_terms(self, user_id):
         with self.engine().connect() as db:
             return [dict(r) for r in db.execute(select(terms.c.id, terms.c.term)

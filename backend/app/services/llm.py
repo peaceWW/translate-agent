@@ -45,6 +45,10 @@ class LLMService:
 
     def deepseek_config(self) -> LLMConfig:
         return LLMConfig(
+            provider="deepseek",
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com/v1",
+            max_tokens=16384,
             api_key=self.settings.deepseek_api_key,
             translation_model="deepseek-flash",
             translation_base_url="https://api.deepseek.com/v1",
@@ -55,28 +59,15 @@ class LLMService:
         )
 
     def normalize_config(self, config: LLMConfig) -> LLMConfig:
-        """Resolve immutable DeepSeek credentials for each selected role."""
-        from urllib.parse import urlparse
-
+        """Enforce the server-owned DeepSeek preset for every account and role."""
         cfg = config.model_copy()
         fixed = self.deepseek_config()
         for prefix in ("", "translation_", "vision_"):
-            model = getattr(cfg, prefix + "model")
-            url = getattr(cfg, prefix + "base_url")
-            selected = (
-                model.lower().startswith("deepseek")
-                or urlparse(url).hostname == "api.deepseek.com"
-                or (not prefix and cfg.provider.strip().lower() == "deepseek")
-            )
-            if prefix and not model and cfg.provider == "deepseek":
-                selected = True
-            if selected:
-                for field in ("model", "base_url", "api_key"):
-                    setattr(cfg, prefix + field, getattr(fixed, prefix + field))
-                if not prefix:
-                    cfg.provider = "deepseek"
-                    cfg.max_tokens = fixed.max_tokens
-                    cfg.system_prompt = fixed.system_prompt
+            for field in ("model", "base_url", "api_key"):
+                setattr(cfg, prefix + field, getattr(fixed, prefix + field))
+        cfg.provider = fixed.provider
+        cfg.max_tokens = fixed.max_tokens
+        cfg.system_prompt = fixed.system_prompt
         return cfg
 
     def load_config(self) -> LLMConfig:
@@ -259,7 +250,8 @@ class LLMService:
 
     async def test_connection(self, config: Optional[LLMConfig] = None) -> dict:
         """Check every effective endpoint; exercise image input for vision."""
-        cfg = config or self.load_config()
+        supplied = config or self.load_config()
+        cfg = self.normalize_config(supplied)
         async def check(role, label, effective, vision=False, enabled=True):
             item = dict(role=role, label=label, model=effective.model,
                         inherited=role != 'reasoning' and not getattr(cfg, role + '_model', ''),
@@ -285,7 +277,8 @@ class LLMService:
                 return dict(item, message='图像输入及识别通过' if vision else '文本请求通过')
             except Exception as exc:
                 message = str(exc)
-                for key in (cfg.api_key, cfg.translation_api_key, cfg.vision_api_key):
+                for key in (cfg.api_key, cfg.translation_api_key, cfg.vision_api_key,
+                            supplied.api_key, supplied.translation_api_key, supplied.vision_api_key):
                     if key:
                         message = message.replace(key, '****')
                 return dict(item, ok=False, status='failed', message=message[:500])

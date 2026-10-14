@@ -37,18 +37,18 @@ class DeepseekConfigTests(unittest.TestCase):
         self.assertEqual(saved.translation_api_key, "test-fixed-key")
         self.assertEqual(saved.vision_base_url, "https://api.deepseek.com/v1")
 
-    def test_other_models_remain_editable_and_reload(self):
+    def test_other_models_are_forced_to_deepseek_and_reload(self):
         cfg = LLMConfig(provider="custom", model="text-model", api_key="other-key",
                         base_url="https://example.org/v1", translation_model="translator",
                         vision_model="vision-model")
-        self.assertEqual(self.service.save_config(cfg), cfg)
-        self.assertEqual(self.service.load_config(), cfg)
+        self.assertEqual(self.service.save_config(cfg), self.service.deepseek_config())
+        self.assertEqual(self.service.load_config(), self.service.deepseek_config())
 
     def test_deepseek_role_on_other_provider_is_locked(self):
         cfg = LLMConfig(provider="custom", model="other", base_url="https://example.org",
                         translation_model="deepseek-chat", translation_api_key="tampered")
         result = self.service.normalize_config(cfg)
-        self.assertEqual(result.model, "other")
+        self.assertEqual(result.model, "deepseek-flash")
         self.assertEqual(result.translation_model, "deepseek-flash")
         self.assertEqual(result.translation_api_key, "test-fixed-key")
 
