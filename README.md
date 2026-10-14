@@ -283,7 +283,7 @@ npm run dev
 
 ## 配置说明
 
-个人自定义配置通过界面保存在 `personal_model_configs`；查询、兼容接口 `/config/raw` 和保存响应均遮蔽密钥。新账户初始化为通义千问配置，可通过私有环境变量 `DEFAULT_QWEN_API_KEY` 提供默认密钥，每个账户独立保存。服务端 `LLMService.normalize_config()` 对 DeepSeek 模型、域名或 provider 命中的角色仍应用固定预设；该既有 P0 行为没有修改。其他模型按个人配置连接。
+个人自定义配置通过界面保存在 `personal_model_configs`；查询、兼容接口 `/config/raw` 和保存响应均遮蔽密钥。新账户初始化为 DeepSeek 固定预设，推理、翻译和视觉角色均为 `deepseek-flash`，输出上限为 `16384`，每个账户独立保存。已有个人配置不被默认值覆盖；若账户曾保存通义千问配置，可在模型配置页选择 DeepSeek 预设后保存以恢复。服务端 `LLMService.normalize_config()` 对 DeepSeek 模型、域名或 provider 命中的角色仍应用固定预设；该既有 P0 行为没有修改。其他模型按个人配置连接。
 
 当前 `core/config.py` 存在非空的硬编码 DeepSeek 密钥默认值；本文不复制其内容。`DEEPSEEK_API_KEY` 可由环境覆盖，但移除源码凭据仍是待实施的 P0 建议。翻译方式可显式设置为 `text` 或 `vision`；`auto` 保留按模型名判断的兼容逻辑。服务端是否实际支持图片输入需用目标服务验证。采样温度由请求代码固定，不提供温度配置项。
 

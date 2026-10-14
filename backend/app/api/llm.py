@@ -34,7 +34,7 @@ async def get_deepseek_preset() -> LLMConfig:
 @router.get('/config')
 @router.get('/config/raw', deprecated=True)
 async def get_config(user=Depends(current_user)):
-    return masked(user_config(user['id']))
+    return masked(service.normalize_config(user_config(user['id'])))
 
 
 def resolve(config, user):
@@ -43,6 +43,7 @@ def resolve(config, user):
     for key in KEY_FIELDS:
         if getattr(cfg, key) == '****':
             setattr(cfg, key, getattr(current, key))
+    cfg = service.normalize_config(cfg)
     # Prevent reuse of the system key at a user-chosen endpoint.
     default_key = get_settings().default_qwen_api_key
     for effective in (cfg, cfg.effective_translation_config(), cfg.effective_vision_config()):

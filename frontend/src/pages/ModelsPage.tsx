@@ -2,19 +2,19 @@ import { useEffect, useState } from 'react'
 import { api, type LLMConfig } from '../api'
 
 const defaultConfig: LLMConfig = {
-  provider: 'qwen',
-  model: 'qwen-plus',
+  provider: 'deepseek',
+  model: 'deepseek-flash',
   api_key: '',
-  base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-  max_tokens: 4096,
+  base_url: 'https://api.deepseek.com/v1',
+  max_tokens: 16384,
   system_prompt:
     '你是一位专业的学术论文翻译助手。请准确翻译学术内容，严格保留公式、数字、单位、引用编号、图表编号与专有名词。',
   translation_model: 'deepseek-flash',
   translation_base_url: 'https://api.deepseek.com/v1',
   translation_api_key: '',
   body_font: 'yahei',
-  vision_model: 'qwen-vl-max',
-  vision_base_url: '',
+  vision_model: 'deepseek-flash',
+  vision_base_url: 'https://api.deepseek.com/v1',
   vision_api_key: '',
   vision_scale: 2,
 }
@@ -106,7 +106,7 @@ export default function ModelsPage() {
         <header className="page-header">
         <div>
           <h1>模型配置</h1>
-          <p className="muted">配置仅属于当前账户，保存到数据库后持续生效。新账户默认使用通义千问。</p>
+          <p className="muted">配置仅属于当前账户，保存到数据库后持续生效。新账户默认使用 DeepSeek。</p>
         </div>
       </header>
 

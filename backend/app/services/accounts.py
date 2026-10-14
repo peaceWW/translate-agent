@@ -1,7 +1,6 @@
 """Compatibility facade for account persistence; HTTP authentication lives in api.auth."""
 import hashlib
 import secrets
-from app.core.config import get_settings
 from app.services.database import engine, metadata, users, sessions, owned, terms, configs, attempts, files
 from app.services.account_repository import AccountRepository
 
@@ -28,9 +27,8 @@ QWEN_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 
 
 def default_user_config():
-    from app.models.schemas import LLMConfig
-    return LLMConfig(provider='qwen', model='qwen-plus', base_url=QWEN_URL,
-                     api_key=get_settings().default_qwen_api_key, vision_model='qwen-vl-max')
+    from app.services.llm import LLMService
+    return LLMService().deepseek_config()
 
 
 def user_config(user_id):
