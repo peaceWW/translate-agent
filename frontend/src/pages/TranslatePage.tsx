@@ -136,7 +136,7 @@ function DocumentReader({ docId }: { docId: string }) {
       {error && <p className="error" role="alert">{error}</p>}
       {meta?.status === 'failed' && <p className="error">{meta.message}</p>}
       {layout?.status === 'failed' && <p className="error">译文文件生成失败。{layout.details?.join('；')}</p>}
-      {!!layout?.block_outcomes?.length && <p className="muted small">已完成 {layout.block_outcomes.filter(b => b.layout_status === 'inserted').length} 处翻译，{layout.block_outcomes.filter(b => b.layout_status === 'original_retained').length} 处保留原文。</p>}
+      {!!layout?.block_outcomes?.length && <p className="muted small">已完成 {layout.block_outcomes.filter(b => b.layout_status === 'inserted').length} 处翻译，{layout.block_outcomes.filter(b => b.layout_status === 'original_retained').length} 处保留原文{!!layout?.layout_condensations && `，${layout.layout_condensations} 处为适配版面已无损精简`}。</p>}
       {layout?.retained_blocks?.map((b,i) => <p key={i}><button className="text-button" onClick={() => goPage(b.page)}>第 {b.page} 页</button> · {b.reason}</p>)}
     </details>}
   </div>
