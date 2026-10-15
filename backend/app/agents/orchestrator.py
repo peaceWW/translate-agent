@@ -15,6 +15,7 @@ import aiofiles
 
 from app.agents.translator import TranslationAgent
 from app.agents.page_repair import PageRepairAgent
+from app.agents.layout_condenser import LayoutCondenser, char_budget_from_decision
 from app.agents.vision_translator import VisionTranslationAgent
 from app.agents.layout_annotator import LayoutAnnotator
 from app.core.config import get_settings
@@ -24,11 +25,12 @@ from app.models.schemas import (
     DocumentMeta,
     LayoutBlock,
     LLMConfig,
+    QASummary,
     TranslateRequest,
     TranslateResult,
     TranslatedBlock,
 )
-from app.services.llm import LLMService
+from app.services.llm import LLMService, ModelUnavailable
 from app.services.layout_absorb import apply_semantic_absorbs
 from app.services.layout_rebuild import rebind_cached_translations
 from app.services.translation_validation import validate_page, validate_result, normalized, is_literal
@@ -56,6 +58,9 @@ class DocumentAgent:
         self.publication = FilePublication(self.settings, self.object_files)
         self._state_lock = RLock()
         self._executing = set()
+        # User-requested stops: flagged docs + the asyncio task of each live run.
+        self._stop_requested: set[str] = set()
+        self._run_tasks: dict[str, asyncio.Task] = {}
         self.uploads = UploadCoordinator(self.publication, self.get_meta, self._save_index,
             self._assert_idle, self.assert_current_run, self.output_pdf_path, self._state_lock)
         self.llm = LLMService()
@@ -67,6 +72,7 @@ class DocumentAgent:
         self.layout_annotator = LayoutAnnotator(self.llm)
         self.structured = StructuredTranslator(self.llm)
         self.page_repair = PageRepairAgent(self.llm)
+        self.condenser = LayoutCondenser(self.llm)
         self.qa = QAService()
         self._docs: dict[str, DocumentMeta] = {}
         self._layouts: dict[str, list[LayoutBlock]] = {}
@@ -279,6 +285,14 @@ class DocumentAgent:
         if result.status in {'completed', 'failed'}:
             self._log_quality_result(result)
 
+    async def _save_result_async(self, result: TranslateResult) -> None:
+        """Persist without blocking the loop: result.json grows to megabytes."""
+        self.assert_current_run(result.doc_id, result.translation_run_id)
+        await asyncio.to_thread(self.store.save_result, result)
+        self._results[result.doc_id] = result
+        if result.status in {'completed', 'failed'}:
+            self._log_quality_result(result)
+
     def upload_translated(self, doc_id, path=None, *, required=False):
         return self.uploads.upload(doc_id, path, required=required)
 
@@ -369,15 +383,49 @@ class DocumentAgent:
         meta.status = "queued"
         meta.progress = 1
         meta.message = "已加入翻译队列"
+        # A new run must not show the previous run's 处理结果 (retained blocks,
+        # warnings, timings) for pages being re-translated. Diagnostics survive
+        # only for kept pages whose existing translation stays in the output.
+        kept_report = {"version": LAYOUT_VERSION, "status": "in_progress"}
+        if previous:
+            kept_report.update({
+                key: [entry for entry in (previous.layout_report.get(key) or [])
+                      if entry.get('page') not in set(selected)]
+                for key in ('retained_blocks', 'layout_decisions', 'block_outcomes',
+                            'style_warnings', 'page_timings')
+            })
         self._save_result(TranslateResult(
             doc_id=doc_id, translation_run_id=meta.translation_run_id,
             status="queued", progress=1, message=meta.message,
             blocks=[b.model_copy(deep=True) for b in previous.blocks] if previous else [],
-            **({"qa": previous.qa.model_copy(deep=True)} if previous else {}),
-            layout_report={**(previous.layout_report if previous else {}), "version": LAYOUT_VERSION, "status": "in_progress"},
+            qa=QASummary(),
+            layout_report=kept_report,
         ))
         self._save_index()
         return meta.translation_run_id
+
+    def stop_translation(self, doc_id: str) -> dict:
+        """User-requested stop of the live run; completed pages stay readable.
+
+        Also settles zombie runs (status running but no live task, e.g. after a
+        crash) so a stuck document can always be stopped, deleted or retried.
+        """
+        with self._state_lock:
+            if doc_id not in self._docs:
+                raise ValueError("文档不存在")
+            if self._docs[doc_id].status not in RUNNING:
+                raise ValueError("当前没有正在进行的翻译")
+            self._stop_requested.add(doc_id)
+            task = self._run_tasks.get(doc_id)
+            executing = doc_id in self._executing
+        if task is not None and not task.done():
+            task.cancel()
+            return {"ok": True, "message": "正在停止翻译，已完成的页面会保留"}
+        if not executing:
+            # No live task owns the run: settle it right here.
+            self.fail_translation(doc_id, '已手动停止翻译')
+            self._stop_requested.discard(doc_id)
+        return {"ok": True, "message": "已停止翻译，已完成的页面仍可查看"}
 
     def fail_translation(self, doc_id: str, message: str) -> None:
         meta = self._docs[doc_id]
@@ -405,21 +453,38 @@ class DocumentAgent:
         if doc_id in self._executing:
             raise ValueError('翻译任务已被认领')
         self._executing.add(doc_id)
+        task = asyncio.current_task()
+        if task is not None:
+            self._run_tasks[doc_id] = task
         trace_path = self._doc_dir(doc_id) / 'runs' / run_id / 'translation.jsonl'
         with trace_scope(trace_path, doc_id=doc_id, run_id=run_id,
                          secrets=(config.api_key, config.translation_api_key, config.vision_api_key)):
             emit('run_start', selected_pages=self._docs[doc_id].selected_pages)
             try:
+                if doc_id in self._stop_requested:
+                    # Stopped between queueing and execution.
+                    raise asyncio.CancelledError()
+                # Pre-flight: refuse doomed runs in seconds when the endpoint
+                # is down, instead of burning timeouts on every page.
+                await self.llm.ensure_available()
                 result = await self._translate_pages(doc_id, req, config)
                 emit('run_finish', status=result.status, qa=result.qa, layout_report=result.layout_report)
                 return result
-            except (Exception, asyncio.CancelledError) as exc:
+            except asyncio.CancelledError:
+                message = '已手动停止翻译' if doc_id in self._stop_requested else '任务已中断，可重试'
+                emit('run_error', error_type='CancelledError', error=message)
+                if self._docs[doc_id].translation_run_id == run_id:
+                    self.fail_translation(doc_id, message)
+                raise
+            except Exception as exc:
                 emit('run_error', error_type=type(exc).__name__, error=str(exc))
                 if self._docs[doc_id].translation_run_id == run_id:
                     self.fail_translation(doc_id, str(exc) or '任务已中断，可重试')
                 raise
             finally:
                 self._executing.discard(doc_id)
+                self._run_tasks.pop(doc_id, None)
+                self._stop_requested.discard(doc_id)
 
     async def _translate_pages(self, doc_id: str, req: TranslateRequest, config: LLMConfig) -> TranslateResult:
         meta = self._docs[doc_id]
@@ -491,8 +556,7 @@ class DocumentAgent:
         for key in page_report_keys:
             aggregate[key] = list(result.layout_report.get(key, []))
         # ── Page-level vision translation with classic text fallback ──
-        _TRANSLATE_WORKERS = 6
-        _translate_sem = asyncio.Semaphore(_TRANSLATE_WORKERS)
+        _translate_sem = asyncio.Semaphore(max(6, self.settings.llm_concurrency))
         # Prefer vision whenever a VL model is configured / detected; else text pipeline.
         use_vision = config.has_vision_model()
 
@@ -504,6 +568,9 @@ class DocumentAgent:
                         config=config,
                     )
                     return validate_result(block, translated, req.target_lang)
+                except ModelUnavailable:
+                    # Endpoint outage: no point queueing more doomed fallback work.
+                    raise
                 except Exception as exc:
                     return TranslatedBlock(
                         source_id=block.source_id, page=block.page, type=block.type,
@@ -525,7 +592,19 @@ class DocumentAgent:
                 return page_results
             logger.info('translation fallback page=%s blocks=%s reasons=%s',
                 need[0].page, len(need), [by_id[b.source_id].qa.get('translation_status', 'invalid') for b in need])
-            repaired = await asyncio.gather(*[_classic_one(b) for b in need])
+            if use_vision:
+                # Vision failures arrive per page: repair them with one batched
+                # structured request instead of N per-block calls. Units that
+                # still fail fall through to _classic_one inside translate_page_units.
+                repaired = await self.structured.translate_page_units(
+                    need,
+                    source_lang=req.source_lang,
+                    target_lang=req.target_lang,
+                    config=config,
+                    translate_block_fn=_classic_one,
+                )
+            else:
+                repaired = await asyncio.gather(*[_classic_one(b) for b in need])
             for tb in repaired:
                 by_id[tb.source_id] = tb
             order = {b.source_id: i for i, b in enumerate(page_blocks)}
@@ -551,7 +630,7 @@ class DocumentAgent:
             rendered = perf_counter()
             stats = await self.layout_annotator.annotate_page(
                 page_blocks, config=config, use_llm=True,
-                image_path=image_path if use_vision else None,
+                image_path=image_path if use_vision and self.settings.layout_annotate_images else None,
                 only_uncertain=self.settings.layout_only_uncertain,
             )
             apply_terms(page_blocks, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
@@ -673,6 +752,14 @@ class DocumentAgent:
         meta.current_page = selected_pages[0]
         meta.message = "正在识别并翻译页面…"
         self._save_index()
+        # Per-page QA summaries: rechecking every accumulated block on each page
+        # is O(pages × blocks); check once per changed page and fold instead.
+        page_qa: dict[int, QASummary] = {}
+        prior_blocks: dict[int, list[TranslatedBlock]] = {}
+        for tb in result.blocks:
+            prior_blocks.setdefault(tb.page, []).append(tb)
+        for page, items in prior_blocks.items():
+            page_qa[page] = self.qa.check(items, target_lang=req.target_lang)
         async with ordered_pages(prepare_selected, len(selected_pages), self.settings.page_concurrency, self.settings.page_prefetch) as prepared:
             async for selected_index, values in prepared:
                 page_number = selected_pages[selected_index - 1]
@@ -694,16 +781,17 @@ class DocumentAgent:
                     annotate_stats[key] += stats.get(key, 0)
                 compose_started = perf_counter()
                 meta.progress = 5 + 90 * ((selected_index - 1) + .8) / len(selected_pages)
+                meta.status = "composing"
                 if failed:
                     meta.message = (
                         f"第 {page_number}/{meta.page_count} 页：已翻译 {total - failed}/{total} 段"
-                        f"（{failed} 段仍失败，将保留原文）"
+                        f"（{failed} 段仍失败，将保留原文），正在校验并排版"
                     )
                 else:
-                    meta.message = f"第 {page_number}/{meta.page_count} 页：已翻译 {total}/{total} 段"
-                self._save_index()
-                meta.status = "composing"
-                meta.message = f"正在校验并排版第 {page_number}/{meta.page_count} 页（Anchor/Flow）"
+                    meta.message = (
+                        f"第 {page_number}/{meta.page_count} 页：已翻译 {total}/{total} 段，"
+                        f"正在校验并排版（Anchor/Flow）"
+                    )
                 self._save_index()
                 report = {}
                 emit("compose_start", page=page_number, blocks=page_blocks, translations=page_results)
@@ -711,6 +799,13 @@ class DocumentAgent:
                 await asyncio.to_thread(self.composer.compose_page, pdf_path,
                                         self.page_pdf_path(doc_id, page_number), page_number,
                                         page_blocks, page_results, report=report)
+                # 排版穷尽的块先尝试无损精简译文再重排一次，而不是直接保留原文。
+                report, page_results, condensed_count = await self._condense_and_refit(
+                    doc_id, pdf_path, page_number, page_blocks, page_results, report,
+                    target_lang=req.target_lang, config=config)
+                if condensed_count:
+                    aggregate.setdefault('layout_condensations', 0)
+                    aggregate['layout_condensations'] += condensed_count
                 emit("compose_finish", page=page_number, report=report)
                 for key in page_report_keys:
                     aggregate[key] = [entry for entry in aggregate[key] if entry.get('page') != page_number]
@@ -719,11 +814,13 @@ class DocumentAgent:
                 logger.info("page completed doc=%s run=%s page=%s timings=%s", doc_id,
                             meta.translation_run_id, page_number, timings)
                 # Persist only fully prepared pages; other workers may be annotating.
-                self.store.save_layout(doc_id, [b for b in blocks if b.page <= page_number
+                await asyncio.to_thread(self.store.save_layout, doc_id, [
+                    b for b in blocks if b.page <= page_number
                     or (b.page in meta.translated_pages and b.page not in selected_pages)])
                 result.blocks = [b for b in result.blocks if b.page != page_number] + page_results
                 result.blocks.sort(key=lambda b: b.page)
-                result.qa = self.qa.check(result.blocks, target_lang=req.target_lang)
+                page_qa[page_number] = self.qa.check(page_results, target_lang=req.target_lang)
+                result.qa = QAService.merge(page_qa.values())
                 for key in ("translated_blocks", "protected_regions_checked"):
                     aggregate[key] += report.get(key, 0)
                 if report.get('absorbed_blocks'):
@@ -767,7 +864,7 @@ class DocumentAgent:
                 result.status = "translating"
                 result.progress = meta.progress
                 result.message = meta.message
-                self._save_result(result)
+                await self._save_result_async(result)
                 # Publish only after the checked PDF and its result are durably available.
                 meta.completed_pages.append(page_number)
                 meta.translated_pages = sorted(set(meta.translated_pages) | {page_number})
@@ -800,6 +897,67 @@ class DocumentAgent:
         meta.message = result.message
         self._save_index()
         return result
+
+    async def _condense_and_refit(self, doc_id: str, pdf_path: Path, page_number: int,
+                                  page_blocks: list[LayoutBlock], page_results: list[TranslatedBlock],
+                                  report: dict, *, target_lang: str,
+                                  config: LLMConfig) -> tuple[dict, list[TranslatedBlock], int]:
+        """Second layout pass for blocks whose wording — not geometry — is the blocker.
+
+        Blocks that exhausted every compression level keep the original language
+        only because the translation itself is too long. Re-word them once
+        (validated information-lossless), then re-compose the page. The retry
+        report fully replaces the first one for this page; blocks that still do
+        not fit keep their retention.
+        """
+        exhausted = {entry['source_id']: entry for entry in report.get('retained_blocks', [])
+                     if str(entry.get('reason', '')).startswith('当前排版策略用尽')}
+        if not exhausted:
+            return report, page_results, 0
+        decisions = {d.get('source_id'): d for d in report.get('layout_decisions', [])
+                     if d.get('source_id') in exhausted}
+        by_id = {tb.source_id: tb for tb in page_results}
+        payload = []
+        for sid, tb in by_id.items():
+            if sid not in exhausted or tb.translated_text.startswith(('[翻译失败:', '[MERGED_INTO:')):
+                continue
+            decision = decisions.get(sid) or {}
+            # TOC / glossary rows mirror reference lists: re-wording them is a
+            # content risk with no layout payoff — leave them retained.
+            if decision.get('strategy_id') in {'toc_table', 'terms_rows'}:
+                continue
+            budget = char_budget_from_decision(decision)
+            if budget <= 0:
+                continue
+            payload.append({'source_id': sid, 'type': tb.type.value,
+                            'source_text': tb.source_text, 'translation': tb.translated_text,
+                            'budget': budget})
+        if not payload:
+            return report, page_results, 0
+        meta = self._docs.get(doc_id)
+        if meta is not None:
+            meta.message = (f"第 {page_number}/{meta.page_count} 页：{len(payload)} 处译文超出版面，"
+                            f"正在无损精简后重排…")
+            self._save_index()
+        logger.info('layout condense doc=%s page=%s blocks=%s', doc_id, page_number,
+                    [b['source_id'] for b in payload])
+        try:
+            condensed = await self.condenser.condense(payload, target_lang=target_lang, config=config)
+        except Exception:
+            logger.exception('layout condense failed page=%s', page_number)
+            return report, page_results, 0
+        if not condensed:
+            return report, page_results, 0
+        for sid, text in condensed.items():
+            tb = by_id[sid]
+            tb.qa['layout_condensed'] = True
+            tb.qa['pre_condense_translation'] = tb.translated_text
+            tb.translated_text = text
+        retry: dict = {}
+        await asyncio.to_thread(self.composer.compose_page, pdf_path,
+                                self.page_pdf_path(doc_id, page_number), page_number,
+                                page_blocks, page_results, report=retry)
+        return retry, page_results, len(condensed)
 
     def rebuild_layout(self, doc_id: str) -> TranslateResult:
         self._start_maintenance(doc_id, 'composing')

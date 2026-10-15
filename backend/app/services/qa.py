@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Iterable
 
 from app.models.schemas import QASummary, TranslatedBlock
 from app.services.translation_validation import translation_issue
@@ -98,6 +99,29 @@ class QAService:
             citation_fidelity=citation_ok,
             missing_paragraphs=missing_paragraphs,
             overall_pass=overall,
+            details=details[:50],
+        )
+
+    @staticmethod
+    def merge(summaries: Iterable[QASummary]) -> QASummary:
+        """Fold per-page summaries so long runs avoid rechecking every block each page."""
+        details: list[str] = []
+        numeric_ok = unit_ok = formula_ok = citation_ok = True
+        missing_paragraphs = 0
+        for summary in summaries:
+            numeric_ok = numeric_ok and summary.numeric_fidelity
+            unit_ok = unit_ok and summary.unit_fidelity
+            formula_ok = formula_ok and summary.formula_fidelity
+            citation_ok = citation_ok and summary.citation_fidelity
+            missing_paragraphs += summary.missing_paragraphs
+            details.extend(summary.details)
+        return QASummary(
+            numeric_fidelity=numeric_ok,
+            unit_fidelity=unit_ok,
+            formula_fidelity=formula_ok,
+            citation_fidelity=citation_ok,
+            missing_paragraphs=missing_paragraphs,
+            overall_pass=all([numeric_ok, unit_ok, formula_ok, citation_ok, missing_paragraphs == 0]),
             details=details[:50],
         )
 

@@ -30,6 +30,12 @@ def mask_config(config: LLMConfig) -> LLMConfig:
 async def get_deepseek_preset() -> LLMConfig:
     return mask_config(service.deepseek_config())
 
+
+@router.get('/health')
+async def model_health(force: bool = False):
+    """Model endpoint availability; `force=1` bypasses the probe cache."""
+    return await service.availability(force=force)
+
 @router.get('/config')
 @router.get('/config/raw', deprecated=True)
 async def get_config(user=Depends(current_user)):

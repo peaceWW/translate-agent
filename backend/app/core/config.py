@@ -28,14 +28,34 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-flash"
     llm_max_tokens: int = 16384
-    page_concurrency: int = Field(default=2, ge=1, le=3)
-    page_prefetch: int = Field(default=4, ge=1, le=12)
-    semantic_concurrency: int = Field(default=3, ge=1, le=6)
+    # Throughput budget: page preparation is LLM-bound, so page/LLM concurrency
+    # dominate wall time. Measured runs saturated at ~2 in-flight requests with
+    # the old defaults (page 2 / llm 3); 4 pages × ~2 serial calls each keeps
+    # the 6-request LLM budget busy without unbounded API pressure.
+    page_concurrency: int = Field(default=4, ge=1, le=8)
+    page_prefetch: int = Field(default=8, ge=1, le=24)
+    semantic_concurrency: int = Field(default=4, ge=1, le=8)
     llm_queue_timeout_seconds: float = Field(default=60, gt=0)
-    llm_concurrency: int = Field(default=3, ge=1, le=12)
+    llm_concurrency: int = Field(default=6, ge=1, le=16)
+    # Send the rendered page image to the layout annotator. Text-only annotation
+    # (bbox/font/bold/align payload) is ~2-3x faster; enable if ambiguous pages
+    # need visual confirmation of hierarchy.
+    layout_annotate_images: bool = False
     llm_timeout_seconds: float = Field(default=120, gt=0)
     llm_request_budget_seconds: float = Field(default=150, gt=0)
     llm_max_retries: int = Field(default=1, ge=0, le=2)
+    # Circuit breaker: after this many consecutive transport-level failures
+    # (timeout / API error / queue timeout) reject new requests instantly for
+    # the cooldown window, so an endpoint outage fails the run in seconds
+    # instead of burning the full request budget on every page.
+    llm_failure_threshold: int = Field(default=6, ge=1, le=20)
+    llm_failure_cooldown_seconds: float = Field(default=120, gt=0, le=600)
+    # Availability probing: one tiny chat request used by /api/llm/health and
+    # the pre-flight check before each run. Results are cached so polling the
+    # UI never hammers the endpoint; a down endpoint is re-checked sooner.
+    llm_probe_timeout_seconds: float = Field(default=15, gt=0, le=60)
+    llm_health_ttl_seconds: float = Field(default=60, gt=0, le=600)
+    llm_health_failure_ttl_seconds: float = Field(default=15, gt=0, le=120)
     layout_only_uncertain: bool = True
     pdf_region_analysis: bool = True
 

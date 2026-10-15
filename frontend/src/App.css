@@ -746,3 +746,33 @@ input::placeholder { color:#8496ad; }
 .translated-pages { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:16px 20px; margin:10px 0 18px; background:var(--primary-soft); border-radius:10px; font-size:13px; }
 .translated-pages > span { overflow-wrap:anywhere; }
 .pdf-page-number .chip { margin-left:8px; }
+
+.model-health-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid #ffc9c9;
+  border-left: 4px solid var(--danger);
+  border-radius: 10px;
+  background: #fff5f5;
+  color: var(--danger);
+}
+
+.model-health-banner strong {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.model-health-banner span {
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.model-health-banner .btn.ghost {
+  color: var(--danger);
+  border-color: #ffc9c9;
+  white-space: nowrap;
+}

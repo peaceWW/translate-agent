@@ -11,6 +11,13 @@ from app.models.schemas import LayoutBlock, BBox, BlockType, LLMConfig
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def setUp(self):
+        # Circuit/probe state is shared module-wide across LLMService
+        # instances; isolate it between tests.
+        LLMService.reset_health()
+
+    async def tearDown(self):
+        LLMService.reset_health()
     async def test_overlapping_preparation_bounded_and_ordered_publication(self):
         first = asyncio.Event()
         second = asyncio.Event()
@@ -80,6 +87,100 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(isinstance(value, TimeoutError) for value in results))
         client.chat.completions.create = AsyncMock(return_value='success')
         self.assertEqual(await llm._request(client, model='test'), 'success')
+
+    async def test_consecutive_failures_trip_fast_fail_then_recover(self):
+        from app.services.llm import ModelUnavailable
+        llm = LLMService()
+        llm.settings = Settings(llm_concurrency=1, llm_failure_threshold=2,
+                                llm_failure_cooldown_seconds=.2,
+                                llm_health_ttl_seconds=60)
+        calls = []
+        async def failing(**kwargs):
+            calls.append(1)
+            raise RuntimeError('api down')
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=failing)))
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                await llm._request(client, model='test')
+        self.assertEqual(len(calls), 2)
+        # Tripped: rejected without reaching the client.
+        started = asyncio.get_running_loop().time()
+        with self.assertRaises(ModelUnavailable):
+            await llm._request(client, model='test')
+        self.assertLess(asyncio.get_running_loop().time() - started, 0.1)
+        self.assertEqual(len(calls), 2)
+        # After the cooldown a probe goes through; success resets the breaker.
+        await asyncio.sleep(.25)
+        client.chat.completions.create = AsyncMock(return_value='success')
+        self.assertEqual(await llm._request(client, model='test'), 'success')
+        self.assertEqual(await llm._request(client, model='test'), 'success')
+
+    async def test_availability_probe_down_cached_then_recover(self):
+        from app.services.llm import ModelUnavailable
+        llm = LLMService()
+        llm.settings = Settings(llm_probe_timeout_seconds=.2, llm_health_ttl_seconds=60,
+                                llm_health_failure_ttl_seconds=.5)
+        cfg = llm.deepseek_config()
+        calls = []
+        async def failing(**kwargs):
+            calls.append(1)
+            raise RuntimeError('503 Service is too busy')
+        llm._clients[(cfg.api_key, cfg.base_url)] = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=failing)))
+        health = await llm.availability()
+        self.assertFalse(health['ok'])
+        self.assertEqual(health['status'], 'down')
+        self.assertIn('503', health['message'])
+        # Cached failure: within the failure TTL no second probe fires.
+        await llm.availability()
+        self.assertEqual(len(calls), 1)
+        with self.assertRaises(ModelUnavailable):
+            await llm.ensure_available()
+        # After the TTL a probe goes through; success clears the failure count.
+        llm._clients[(cfg.api_key, cfg.base_url)] = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value='ok'))))
+        await asyncio.sleep(.55)
+        health = await llm.availability()
+        self.assertTrue(health['ok'])
+        self.assertEqual(health['circuit']['consecutive_failures'], 0)
+        self.assertEqual(len(calls), 1)
+
+    async def test_ensure_available_without_evidence_never_probes(self):
+        # Cold state: no breaker trip, no cached probe → pre-flight must pass
+        # without creating a client or touching the network.
+        llm = LLMService()
+        self.assertEqual(llm._clients, {})
+        await llm.ensure_available()
+        self.assertEqual(llm._clients, {})
+
+    async def test_open_circuit_reports_down_without_probing_then_recovers(self):
+        LLMService.reset_health()
+        llm = LLMService()
+        llm.settings = Settings(llm_concurrency=1, llm_failure_threshold=2,
+                                llm_failure_cooldown_seconds=.1)
+        calls = []
+        async def failing(**kwargs):
+            calls.append(1)
+            raise RuntimeError('api down')
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=failing)))
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                await llm._request(client, model='test')
+        health = await llm.availability()
+        self.assertFalse(health['ok'])
+        self.assertIn('熔断', health['message'])
+        self.assertTrue(health['circuit']['open'])
+        self.assertGreater(health['circuit']['retry_after_seconds'], 0)
+        # The breaker already knows: no extra endpoint probe was made.
+        self.assertEqual(len(calls), 2)
+        # Half-open: once the cooldown lapses, a probe may recover the circuit.
+        llm._clients[(llm.deepseek_config().api_key, llm.deepseek_config().base_url)] = \
+            SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value='ok'))))
+        await asyncio.sleep(.15)
+        health = await llm.availability()
+        self.assertTrue(health['ok'])
+        self.assertFalse(health['circuit']['open'])
+        self.assertEqual(health['circuit']['consecutive_failures'], 0)
 
     async def test_plain_prose_skips_style_model_but_heading_does_not(self):
         llm = SimpleNamespace(chat=AsyncMock(return_value='{"annotations":[]}'))

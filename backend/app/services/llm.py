@@ -10,6 +10,7 @@ import base64
 import json
 import mimetypes
 import re
+import time
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
@@ -22,6 +23,22 @@ from app.services.translation_trace import emit
 logger = logging.getLogger(__name__)
 
 ImageInput = Union[bytes, str, Path]
+
+
+class ModelUnavailable(RuntimeError):
+    """Raised while the circuit breaker considers the endpoint down."""
+
+
+# Shared across every LLMService instance: all roles are pinned to the same
+# endpoint, so outage/circuit/probe state is a property of the service, not of
+# one instance. Mutated only on the event loop, so no lock is needed.
+_health = {
+    "failures": 0,        # consecutive transport-level failures
+    "tripped_until": 0.0,  # monotonic deadline while requests fast-fail
+    "probe_ok": None,      # last explicit health probe result
+    "probe_at": 0.0,       # wall-clock time of the last probe
+    "probe_message": "",
+}
 
 
 class LLMService:
@@ -42,6 +59,7 @@ class LLMService:
         # reuse (keep-alive).  Avoids a new TCP+TLS handshake per translation call.
         self._limits = self._shared_limits
         self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
+        self._probe_lock = asyncio.Lock()
 
     def deepseek_config(self) -> LLMConfig:
         return LLMConfig(
@@ -97,6 +115,15 @@ class LLMService:
         loop = asyncio.get_running_loop()
         if loop not in self._limits:
             self._limits[loop] = asyncio.Semaphore(self.settings.llm_concurrency)
+        # Fail fast while the breaker considers the endpoint down; queued calls
+        # must not wait out the semaphore timeout just to hit a dead API.
+        if _health["failures"] >= self.settings.llm_failure_threshold \
+                and time.monotonic() < _health["tripped_until"]:
+            message = (f"模型服务连续 {_health['failures']} 次超时或失败，"
+                       f"已暂停请求 {self.settings.llm_failure_cooldown_seconds:g} 秒，请稍后重试")
+            emit("model_timing", request_id=request_id, model=kwargs.get("model"),
+                 outcome='circuit_open', queue_seconds=0.0, request_seconds=0.0)
+            raise ModelUnavailable(message)
         queued = perf_counter()
         acquired = False
         started = queued
@@ -124,10 +151,131 @@ class LLMService:
             finished = perf_counter()
             if acquired:
                 self._limits[loop].release()
+            self._record_outcome(outcome)
             logger.info('model request model=%s queue_seconds=%.3f request_seconds=%.3f outcome=%s',
                 kwargs.get('model'), (started if acquired else finished)-queued,
                 finished-started if acquired else 0, outcome)
             emit("model_timing", request_id=request_id, model=kwargs.get("model"), outcome=outcome, queue_seconds=round((started if acquired else finished)-queued,3), request_seconds=round(finished-started if acquired else 0,3))
+
+    def _record_outcome(self, outcome: str) -> None:
+        """Transport-level circuit breaker: successes reset, hard failures trip."""
+        if outcome == 'ok':
+            if _health["failures"]:
+                logger.info('model circuit reset after recovery')
+            _health["failures"] = 0
+            _health["tripped_until"] = 0.0
+            return
+        if outcome not in {'timeout', 'failed', 'queue_timeout'}:
+            return
+        _health["failures"] += 1
+        if _health["failures"] >= self.settings.llm_failure_threshold:
+            _health["tripped_until"] = time.monotonic() + self.settings.llm_failure_cooldown_seconds
+            logger.warning('model circuit OPEN after %s consecutive failures; fast-failing for %.0fs',
+                           _health["failures"], self.settings.llm_failure_cooldown_seconds)
+
+    # ── Availability probing ─────────────────────────────────────────────
+
+    @classmethod
+    def reset_health(cls) -> None:
+        """Clear shared breaker/probe state (tests and explicit re-checks)."""
+        _health.update(failures=0, tripped_until=0.0, probe_ok=None,
+                       probe_at=0.0, probe_message="")
+
+    def _circuit_state(self) -> dict:
+        failures = _health["failures"]
+        retry_after = max(0.0, _health["tripped_until"] - time.monotonic())
+        open_ = failures >= self.settings.llm_failure_threshold and retry_after > 0
+        return {"open": open_, "consecutive_failures": failures,
+                "retry_after_seconds": round(retry_after, 1)}
+
+    async def _probe(self) -> None:
+        """One tiny chat request straight to the pinned endpoint.
+
+        Bypasses _request so an open circuit can still be probed for recovery
+        (half-open); the outcome feeds the shared breaker either way.
+        """
+        cfg = self.deepseek_config()
+        client = self._client(cfg)
+        started = perf_counter()
+        try:
+            await asyncio.wait_for(client.chat.completions.create(
+                model=cfg.model, temperature=0, max_tokens=256,
+                messages=[
+                    {"role": "system", "content": "Return only the translation."},
+                    {"role": "user", "content": "Translate to Chinese: Connection successful."},
+                ]), timeout=self.settings.llm_probe_timeout_seconds)
+            self._record_outcome('ok')
+            _health.update(probe_ok=True,
+                           probe_at=time.time(),
+                           probe_message=f"探测成功（{perf_counter() - started:.1f} 秒）")
+        except asyncio.TimeoutError:
+            self._record_outcome('timeout')
+            _health.update(probe_ok=False, probe_at=time.time(),
+                           probe_message=f"探测请求超时（超过 {self.settings.llm_probe_timeout_seconds:g} 秒无响应）")
+        except Exception as exc:
+            self._record_outcome('failed')
+            _health.update(probe_ok=False, probe_at=time.time(),
+                           probe_message=f"探测请求失败：{str(exc)[:200]}")
+
+    async def availability(self, force: bool = False) -> dict:
+        """Current model endpoint health, with a short-lived probe cache.
+
+        Returns status 'up' only when the breaker is closed and the endpoint
+        answered the last probe; 'down' otherwise, with a user-facing message.
+        """
+        circuit = self._circuit_state()
+        if _health["probe_ok"] is None:
+            ttl = 0.0
+        else:
+            ttl = (self.settings.llm_health_ttl_seconds if _health["probe_ok"]
+                   else self.settings.llm_health_failure_ttl_seconds)
+        snapshot_at = _health["probe_at"]
+        fresh = time.time() - snapshot_at < ttl
+        # Half-open: after the breaker's cooldown lapses the cached failure
+        # must not block the recovery probe, so ignore freshness then.
+        tripped = _health["failures"] >= self.settings.llm_failure_threshold
+        if circuit["open"]:
+            # The breaker already knows the endpoint is down; don't hammer it.
+            _health.update(probe_ok=False, probe_at=time.time(),
+                           probe_message=f"连续 {circuit['consecutive_failures']} 次请求失败已熔断")
+        elif force:
+            await self._probe()
+            circuit = self._circuit_state()
+        elif not fresh or tripped:
+            # Deduplicate concurrent pollers (tabs / pre-flight): only the
+            # first caller whose snapshot is still current runs the probe.
+            async with self._probe_lock:
+                if _health["probe_at"] == snapshot_at:
+                    await self._probe()
+            circuit = self._circuit_state()
+        ok = not circuit["open"] and _health["probe_ok"] is True
+        return {
+            "ok": ok,
+            "status": "up" if ok else "down",
+            "model": self.deepseek_config().model,
+            "message": "模型服务可用" if ok else (
+                f"大模型当前不可用：{_health['probe_message']}"
+                + (f"，{circuit['retry_after_seconds']:.0f} 秒后自动重试" if circuit["open"] else "，请稍后重试")),
+            "checked_at": _health["probe_at"],
+            "circuit": circuit,
+        }
+
+    async def ensure_available(self) -> None:
+        """Pre-flight check for long jobs — evidence-based, never probes.
+
+        Refuses only on positive outage evidence (an open breaker, or a probe
+        that failed moments ago) so starting a run adds no network latency;
+        mid-run detection is the breaker's job, and the UI banner keeps the
+        probe cache fresh via /api/llm/health polling.
+        """
+        circuit = self._circuit_state()
+        if circuit["open"]:
+            raise ModelUnavailable(
+                f"大模型当前不可用：连续 {circuit['consecutive_failures']} 次请求失败已熔断，"
+                f"{circuit['retry_after_seconds']:.0f} 秒后自动重试，请稍后重试")
+        if _health["probe_ok"] is False \
+                and time.time() - _health["probe_at"] < self.settings.llm_health_failure_ttl_seconds:
+            raise ModelUnavailable(f"大模型当前不可用：{_health['probe_message']}，请稍后重试")
 
     def _build_messages(
         self, model: str, user_prompt: str, system_prompt: Optional[str], default_system: str,

@@ -6,7 +6,7 @@ import re
 import asyncio
 import fitz
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, Query, Depends, Request
+from fastapi import APIRouter, File, HTTPException, UploadFile, Query, Depends, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
@@ -80,7 +80,7 @@ async def get_progress(doc_id: str):
 
 
 @router.post("/{doc_id}/translate")
-async def translate_document(doc_id: str, req: TranslateRequest, background_tasks: BackgroundTasks, request: Request):
+async def translate_document(doc_id: str, req: TranslateRequest, request: Request):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
@@ -104,8 +104,19 @@ async def translate_document(doc_id: str, req: TranslateRequest, background_task
             # The agent records failure while preserving already-published pages.
             pass
 
-    background_tasks.add_task(_run)
+    # A real task handle (not BackgroundTasks) so POST /cancel can stop it.
+    asyncio.create_task(_run())
     return meta
+
+
+@router.post("/{doc_id}/cancel")
+async def cancel_translation(doc_id: str):
+    if not document_agent.get_meta(doc_id):
+        raise HTTPException(404, "文档不存在")
+    try:
+        return document_agent.stop_translation(doc_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/{doc_id}/upload-translated")

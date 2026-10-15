@@ -177,6 +177,72 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await task
 
+    async def test_stop_translation_cancels_live_run_and_frees_the_document(self):
+        run_id = self.agent.begin_translation('doc', TranslateRequest(), LLMConfig())
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def work(*args):
+            entered.set()
+            await release.wait()
+            return self.result
+        with patch.object(self.agent, '_translate_pages', side_effect=work):
+            task = asyncio.create_task(self.agent.run_translation('doc', TranslateRequest(), LLMConfig(), run_id))
+            await entered.wait()
+            outcome = self.agent.stop_translation('doc')
+            self.assertTrue(outcome['ok'])
+            with self.assertRaises((asyncio.CancelledError, asyncio.TimeoutError)):
+                await asyncio.wait_for(task, 2)
+        self.assertEqual(self.meta.status, 'failed')
+        self.assertIn('已手动停止', self.meta.message)
+        self.assertNotIn('doc', self.agent._executing)
+        self.assertNotIn('doc', self.agent._stop_requested)
+        self.assertNotIn('doc', self.agent._run_tasks)
+        # A stopped document is idle again: retranslation must be accepted.
+        self.agent.begin_translation('doc', TranslateRequest(pages=[1]), LLMConfig())
+
+    async def test_stop_without_live_run_rejects_or_settles_zombies(self):
+        # Completed document: nothing to stop.
+        with self.assertRaises(ValueError):
+            self.agent.stop_translation('doc')
+        # Zombie status (running but no live task, e.g. after a crash): stop
+        # must settle it so the document can be operated on again.
+        self.meta.status = 'translating'
+        outcome = self.agent.stop_translation('doc')
+        self.assertTrue(outcome['ok'])
+        self.assertEqual(self.meta.status, 'failed')
+        self.assertIn('已手动停止', self.meta.message)
+        self.agent.delete_doc('doc')
+
+    async def test_retranslation_clears_previous_processing_report(self):
+        self.result.layout_report = {
+            'version': 4, 'status': 'passed',
+            'retained_blocks': [
+                {'page': 1, 'source_id': 'a', 'reason': '旧 run 的保留原因'},
+                {'page': 2, 'source_id': 'b', 'reason': '未重译页的保留原因'},
+            ],
+            'block_outcomes': [
+                {'source_id': 'a', 'page': 1, 'translation_status': 'translated', 'layout_status': 'inserted'},
+                {'source_id': 'b', 'page': 2, 'translation_status': 'translated', 'layout_status': 'inserted'},
+            ],
+            'style_warnings': [{'page': 1, 'reason': '旧样式告警'}],
+            'page_timings': [{'page': 1, 'render': .1}, {'page': 2, 'render': .1}],
+            'details': ['第 1 页：旧 run 的保留原因', '第 2 页：未重译页的保留原因'],
+        }
+        self.result.qa.details = ['旧 QA 告警']
+        self.agent._save_result(self.result)
+        self.agent.begin_translation('doc', TranslateRequest(pages=[1]), LLMConfig())
+        report = self.agent.get_result('doc').layout_report
+        self.assertEqual(report['status'], 'in_progress')
+        # Page 1 is re-translated this run: its previous diagnostics must not
+        # leak into the new run's 处理结果; page 2's kept-page entries survive.
+        self.assertEqual(report['retained_blocks'],
+                         [{'page': 2, 'source_id': 'b', 'reason': '未重译页的保留原因'}])
+        self.assertEqual(report['block_outcomes'],
+                         [{'source_id': 'b', 'page': 2, 'translation_status': 'translated', 'layout_status': 'inserted'}])
+        self.assertEqual(report['style_warnings'], [])
+        self.assertEqual(report['page_timings'], [{'page': 2, 'render': .1}])
+        self.assertNotIn('details', report)
+        self.assertEqual(self.agent.get_result('doc').qa.details, [])
+
     async def test_stale_upload_result_cannot_publish_new_run_metadata(self):
         self.meta.translation_run_id = 'new'
         with self.assertRaises(ValueError):

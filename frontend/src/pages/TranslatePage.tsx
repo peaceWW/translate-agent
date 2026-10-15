@@ -24,6 +24,7 @@ function DocumentReader({ docId }: { docId: string }) {
   const [view, setView] = useState<'source' | 'target' | 'bilingual'>('bilingual')
   const [zoom, setZoom] = useState(100)
   const [busy, setBusy] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const [selection,setSelection] = useState('')
   const selectionInitialized = useRef(false)
   const [revision, setRevision] = useState(0)
@@ -86,6 +87,11 @@ function DocumentReader({ docId }: { docId: string }) {
     catch (e) { setError(e instanceof Error ? e.message : '启动失败') }
     finally { setBusy(false) }
   }
+  const stop = async () => {
+    if (!window.confirm('停止翻译？已完成页面的译文会保留，剩余页面可随时重译。')) return
+    setStopping(true); setError('')
+    try { await api.cancelTranslate(docId) } catch (e) { setError(e instanceof Error ? e.message : '停止失败') } finally { setStopping(false) }
+  }
   const goPage = (value: number) => {
     setPage(value)
     const row = viewer.current?.querySelector<HTMLElement>(`[data-page="${value}"]`)
@@ -99,6 +105,7 @@ function DocumentReader({ docId }: { docId: string }) {
       <div><h1>{meta?.filename || '加载文档…'}</h1><p className="muted small" role="status">{statusLabel[meta?.status || ''] || '加载中'} · {Math.round(meta?.progress || 0)}%</p></div>
       <div className="header-actions">
         {ready && <button className="btn primary" onClick={() => exportDialog.current?.showModal()}>导出译文</button>}
+        {running && <button className="btn danger" disabled={stopping} onClick={() => void stop()}>{stopping ? '正在停止…' : '停止翻译'}</button>}
         <button className="btn ghost" disabled={busy || running || !meta} onClick={() => void start()}>{busy || running ? '正在翻译…' : result ? '重译所选页' : '开始选页翻译'}</button>
       </div>
     </header>

@@ -37,7 +37,7 @@ from app.services.pdf_text import (
 from app.services.pdf_artwork import visible_vector_regions
 from app.services.pdf_background import presentation_backgrounds
 
-LAYOUT_VERSION = 29
+LAYOUT_VERSION = 30
 # 正文初始字号比原文小一磅，减少中文回填时的换行和溢出。
 BODY_FONT_REDUCE_PT = 1.0
 logger = logging.getLogger(__name__)
@@ -757,6 +757,12 @@ class PDFComposerService:
                             rect.y1 = min(page.rect.y1, original_rect.y1 + 2)
                         else:
                             flow_budget = 36 if absorb_members.get(block.source_id) else 20
+                            # Measured budget: real free space below (clamped by
+                            # obstacles right after) may allow far more than the
+                            # fixed floor — dense translations must not retain the
+                            # original while half a column of whitespace remains.
+                            flow_budget = max(flow_budget,
+                                              min(original_rect.height * 0.6, 60))
                             limit = min(page.rect.height - 12, original_rect.y1 + flow_budget)
                             for obstacle in obstacles:
                                 if min(rect.x1, obstacle.x1) > max(rect.x0, obstacle.x0) and obstacle.y0 >= original_rect.y1 - .1:
@@ -963,14 +969,9 @@ class PDFComposerService:
                         # combinations.  Accept the first that fits; only retain original
                         # text if even the most aggressive compression fails.
                         #
-                        # Strategy priority (readability → space):
-                        #   1. Original font, normal line-height (1.15)
-                        #   2. Original font, compact line-height (1.10)
-                        #   3. −5% font,  compact line-height (1.10)
-                        #   4. −5% font,  tight   line-height (1.05)
-                        #   5. −10% font, tight   line-height (1.05)
-                        #   6. −10% font, minimum line-height (1.00)
-                        #   7. −15% font, minimum line-height (1.00)
+                        # Strategy priority (readability → space): original font/line-height
+                        # first, then progressively smaller × tighter down to 0.62× / 1.00
+                        # (absolute floor stays at min_font_size, default 7pt).
                         # TOC / terms / font-locked fragments: freeze size (only tighten line-height)
                         # so one paragraph cannot end up as two different faces.
                         # Headers shrink until the whole title stays on one line.
@@ -981,6 +982,7 @@ class PDFComposerService:
                                 (0.85, 1.00, None),
                                 (0.78, 1.00, None),
                                 (0.70, 1.00, None),
+                                (0.62, 1.00, None),
                             ]
                         elif toc:
                             _COMPRESSION_LEVELS = [(1.00, 1.00, None)]
@@ -1003,6 +1005,7 @@ class PDFComposerService:
                                 (0.85, 1.00, None),
                                 (0.78, 1.00, None),
                                 (0.70, 1.00, None),
+                                (0.62, 1.00, None),
                             ]
                         fitted = False
                         missing_glyphs = False
@@ -1139,7 +1142,7 @@ class PDFComposerService:
                                     initial_size = float(re.search(r'font-size:([\d.]+)pt', entry[3]).group(1))
                                     minimum = float((entry[0].meta.get('style') or {}).get('min_font_size') or 7)
                                     fitted_css = None
-                                    for factor in (1, .95, .90, .85, .78, .70):
+                                    for factor in (1, .95, .90, .85, .78, .70, .62):
                                         candidate_size = max(minimum, initial_size * factor)
                                         css_again = re.sub(r'font-size:[\d.]+pt', f'font-size:{candidate_size:.2f}pt', entry[3])
                                         with fitz.open() as trial:

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, matchPath } from 'react-router-dom'
 import { api } from './api'
+import type { ModelHealth } from './api'
 import './App.css'
 import { useAccount } from './Auth'
 
@@ -11,11 +12,37 @@ const navItems = [
   { to: '/models', label: '模型配置' },
 ]
 
+function useModelHealth() {
+  const [health, setHealth] = useState<ModelHealth | null>(null)
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    // Poll slowly while healthy; re-check sooner while down so recovery
+    // is picked up without the user refreshing.
+    const tick = async () => {
+      try {
+        const next = await api.modelHealth()
+        if (active) setHealth(next)
+        timer = setTimeout(tick, next.ok ? 60_000 : 15_000)
+      } catch {
+        if (active) timer = setTimeout(tick, 30_000)
+      }
+    }
+    void tick()
+    return () => { active = false; clearTimeout(timer) }
+  }, [])
+  return health
+}
+
 export default function App() {
   const {user,logout} = useAccount()
   const location = useLocation()
   const docId = matchPath('/translate/:docId', location.pathname)?.params.docId
   const [documentTab, setDocumentTab] = useState<{ to: string; label: string } | null>(null)
+  const [bannerDismissed, setBannerDismissed] = useState(false)
+  const health = useModelHealth()
+  // Re-arm the banner after the endpoint recovers, so a new outage is noticed.
+  useEffect(() => { if (health?.ok) setBannerDismissed(false) }, [health?.ok])
 
   useEffect(() => {
     if (!docId) return
@@ -52,6 +79,15 @@ export default function App() {
         <div className="account-menu"><span className="account-avatar" aria-hidden="true">{(user.display_name || user.username).slice(0,1)}</span><span className="account-name" title={user.display_name}>{user.display_name}</span><button className="btn ghost" onClick={logout}>退出登录</button></div>
       </header>
       <main className="main">
+        {health && !health.ok && !bannerDismissed && (
+          <div className="model-health-banner" role="alert">
+            <div>
+              <strong>大模型当前不可用</strong>
+              <span>{health.message}。正在翻译的任务会快速失败，不影响浏览与历史记录。</span>
+            </div>
+            <button className="btn ghost" onClick={() => setBannerDismissed(true)}>知道了</button>
+          </div>
+        )}
         <Outlet />
       </main>
     </div>

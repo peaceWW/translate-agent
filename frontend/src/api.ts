@@ -72,6 +72,15 @@ export type LLMConfig = {
   vision_scale: number
 }
 
+export type ModelHealth = {
+  ok: boolean
+  status: 'up' | 'down'
+  model: string
+  message: string
+  checked_at: number
+  circuit: { open: boolean; consecutive_failures: number; retry_after_seconds: number }
+}
+
 export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
   if (res.status === 401 && !url.startsWith("/api/auth")) window.dispatchEvent(new Event("session-expired"))
@@ -110,6 +119,9 @@ export const api = {
       body: JSON.stringify(body ?? { source_lang: 'en', target_lang: 'zh' }),
     }),
 
+  cancelTranslate: (docId: string) =>
+    request<{ ok: boolean; message: string }>(`/api/documents/${docId}/cancel`, { method: 'POST' }),
+
   rebuildLayout: (docId: string) => request<TranslateResult>(`/api/documents/${docId}/rebuild-layout`, { method: 'POST' }),
 
   getResult: (docId: string) => request<TranslateResult | { status: string; progress: number; message: string }>(`/api/documents/${docId}/result`),
@@ -130,6 +142,8 @@ export const api = {
 
   getPublicConfig: () => request<LLMConfig>('/api/llm/config'),
 
+  modelHealth: (force = false) =>
+    request<ModelHealth>(`/api/llm/health${force ? '?force=1' : ''}`),
   getDeepseekPreset: () => request<LLMConfig>('/api/llm/preset/deepseek'),
   getLLMConfig: () => request<LLMConfig>('/api/llm/config/raw'),
 

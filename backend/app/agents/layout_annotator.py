@@ -73,6 +73,17 @@ ANNOTATOR_USER = """页码：{page}
 {blocks_json}
 """
 
+# Same contract without the page image: measurement payload only. Sending the
+# 360KB page PNG roughly tripled annotate latency for little classification
+# gain on blocks that survived the only_uncertain filter.
+ANNOTATOR_SYSTEM_TEXT_ONLY = ANNOTATOR_SYSTEM.replace(
+    "结合页图与每个文本区块的原文、bbox、原始字号、粗体和对齐，为其选择唯一的 layout_role 与 strategy_id。",
+    "根据每个文本区块的原文、bbox、原始字号、粗体和对齐的测量数据，为其选择唯一的 layout_role 与 strategy_id。",
+).replace(
+    "字体数值与坐标以 PDF 测量数据为准，不要从截图猜测或输出替代数值。",
+    "字体数值与坐标以输入的 PDF 测量数据为准。",
+)
+
 
 def _parse_annotations(raw: str) -> dict[str, dict]:
     text = (raw or "").strip()
@@ -205,7 +216,7 @@ class LayoutAnnotator:
                 )
             else:
                 raw = await self.llm.chat(
-                    prompt, system_prompt=ANNOTATOR_SYSTEM, temperature=0, config=cfg,
+                    prompt, system_prompt=ANNOTATOR_SYSTEM_TEXT_ONLY, temperature=0, config=cfg,
                 )
             mapping = _parse_annotations(raw)
         except Exception as exc:  # noqa: BLE001
