@@ -392,7 +392,7 @@ class DocumentAgent:
                 key: [entry for entry in (previous.layout_report.get(key) or [])
                       if entry.get('page') not in set(selected)]
                 for key in ('retained_blocks', 'layout_decisions', 'block_outcomes',
-                            'style_warnings', 'page_timings')
+                            'style_warnings', 'page_timings', 'page_failures')
             })
         self._save_result(TranslateResult(
             doc_id=doc_id, translation_run_id=meta.translation_run_id,
@@ -548,11 +548,11 @@ class DocumentAgent:
         aggregate = dict(version=LAYOUT_VERSION, status="in_progress", translated_blocks=0,
                          retained_blocks=[], details=[], page_count=0, protected_regions_checked=0,
                          translation_mode="vision", layout_decisions=[], pixel_warnings=[],
-                         layout_annotations=annotate_stats)
+                         page_failures=[], layout_annotations=annotate_stats)
         # Keep diagnostics for retained pages; replace a page's entries only
         # after its replacement PDF has successfully passed composition.
         page_report_keys = ('retained_blocks', 'layout_decisions', 'block_outcomes',
-                            'style_warnings', 'page_timings')
+                            'style_warnings', 'page_timings', 'page_failures')
         for key in page_report_keys:
             aggregate[key] = list(result.layout_report.get(key, []))
         # ── Page-level vision translation with classic text fallback ──
@@ -795,18 +795,52 @@ class DocumentAgent:
                 self._save_index()
                 report = {}
                 emit("compose_start", page=page_number, blocks=page_blocks, translations=page_results)
-                # Native PDF work must not block the event loop serving progress requests.
-                await asyncio.to_thread(self.composer.compose_page, pdf_path,
-                                        self.page_pdf_path(doc_id, page_number), page_number,
-                                        page_blocks, page_results, report=report)
-                # 排版穷尽的块先尝试无损精简译文再重排一次，而不是直接保留原文。
-                report, page_results, condensed_count = await self._condense_and_refit(
-                    doc_id, pdf_path, page_number, page_blocks, page_results, report,
-                    target_lang=req.target_lang, config=config)
-                if condensed_count:
-                    aggregate.setdefault('layout_condensations', 0)
-                    aggregate['layout_condensations'] += condensed_count
-                emit("compose_finish", page=page_number, report=report)
+                try:
+                    # Native PDF work must not block the event loop serving progress requests.
+                    await asyncio.to_thread(self.composer.compose_page, pdf_path,
+                                            self.page_pdf_path(doc_id, page_number), page_number,
+                                            page_blocks, page_results, report=report)
+                    # 排版穷尽的块先尝试无损精简译文再重排一次，而不是直接保留原文。
+                    report, page_results, condensed_count = await self._condense_and_refit(
+                        doc_id, pdf_path, page_number, page_blocks, page_results, report,
+                        target_lang=req.target_lang, config=config)
+                    if condensed_count:
+                        aggregate.setdefault('layout_condensations', 0)
+                        aggregate['layout_condensations'] += condensed_count
+                    emit("compose_finish", page=page_number, report=report)
+                except ValueError as exc:
+                    # 单页排版/校验失败（如保护区像素差异超阈值）：跳过该页、保留
+                    # 原文或既有译文，记录日志并继续其余页，而不是中断整个任务。
+                    # CancelledError/ModelUnavailable 不是 ValueError，仍按原语义传播。
+                    timings['compose'] = round(perf_counter() - compose_started, 3)
+                    aggregate.setdefault('page_timings', []).append(dict(page=page_number, **timings))
+                    reason = str(exc) or '排版校验未通过'
+                    logger.error("page compose failed, skipping page doc=%s run=%s page=%s error=%s",
+                                 doc_id, meta.translation_run_id, page_number, reason)
+                    emit("page_skipped", page=page_number, error=reason)
+                    aggregate['page_failures'] = [entry for entry in aggregate['page_failures']
+                                                  if entry.get('page') != page_number]
+                    aggregate['page_failures'].append({'page': page_number, 'reason': reason})
+                    aggregate["details"] = [
+                        f"第 {entry['page']} 页：{entry['reason']}"
+                        for entry in aggregate["retained_blocks"]
+                    ]
+                    aggregate["details"].extend(
+                        f"第 {entry['page']} 页：{entry['reason']}（整页排版失败，该页保留原文或既有译文）"
+                        for entry in aggregate["page_failures"]
+                    )
+                    aggregate["status"] = "needs_review"
+                    result.layout_report = dict(aggregate)
+                    meta.progress = 5 + 90 * selected_index / len(selected_pages)
+                    meta.message = (f"第 {page_number} 页排版校验未通过已跳过，"
+                                    f"已完成 {selected_index}/{len(selected_pages)} 个所选页")
+                    result.status = "translating"
+                    result.progress = meta.progress
+                    result.message = meta.message
+                    await self._save_result_async(result)
+                    self._save_index()
+                    await asyncio.sleep(0)
+                    continue
                 for key in page_report_keys:
                     aggregate[key] = [entry for entry in aggregate[key] if entry.get('page') != page_number]
                 timings['compose'] = round(perf_counter() - compose_started, 3)
@@ -841,6 +875,10 @@ class DocumentAgent:
                     f"第 {entry['page']} 页：{entry['reason']}"
                     for entry in aggregate["retained_blocks"]
                 ]
+                aggregate["details"].extend(
+                    f"第 {entry['page']} 页：{entry['reason']}（整页排版失败，该页保留原文或既有译文）"
+                    for entry in aggregate["page_failures"]
+                )
                 # Surface a short layout trail in details for TOC / failed fits (easy to scan in UI).
                 for decision in report.get("layout_decisions", []):
                     if decision.get("element") == "toc" or str(decision.get("result", "")).startswith("保留原文"):
@@ -857,7 +895,10 @@ class DocumentAgent:
                 aggregate["details"].extend(
                     f"第 {entry['page']} 页：{entry['reason']}" for entry in aggregate["style_warnings"]
                 )
-                aggregate["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate["pixel_warnings"] or aggregate["style_warnings"] else "in_progress"
+                aggregate["status"] = "needs_review" if (aggregate["retained_blocks"]
+                                                         or aggregate["pixel_warnings"]
+                                                         or aggregate["style_warnings"]
+                                                         or aggregate["page_failures"]) else "in_progress"
                 result.layout_report = dict(aggregate)
                 meta.progress = 5 + 90 * selected_index / len(selected_pages)
                 meta.message = f"已完成 {selected_index}/{len(selected_pages)} 个所选页，可查看已完成页面"
@@ -882,14 +923,25 @@ class DocumentAgent:
                                 [self.page_pdf_path(doc_id, p) if p in meta.translated_pages else None
                                  for p in range(1, meta.page_count + 1)])
         emit("assemble_finish", output=str(self.output_pdf_path(doc_id)))
-        result.layout_report["status"] = "needs_review" if aggregate["retained_blocks"] or aggregate.get("pixel_warnings") or aggregate.get("style_warnings") else "passed"
+        skipped_pages = aggregate.get("page_failures") or []
+        result.layout_report["status"] = "needs_review" if (aggregate["retained_blocks"]
+                                                            or aggregate.get("pixel_warnings")
+                                                            or aggregate.get("style_warnings")
+                                                            or skipped_pages) else "passed"
         if result.layout_report["status"] == "needs_review":
             result.qa.overall_pass = False
             result.qa.details.append("排版检查存在保留原文或保护区差异，请查看排版检查")
+        if skipped_pages:
+            pages_note = '、'.join(f"第 {entry['page']} 页" for entry in skipped_pages)
+            result.qa.overall_pass = False
+            result.qa.details.append(f"{len(skipped_pages)} 页排版校验未通过已跳过：{pages_note}")
         result.status = "completed"
         result.progress = 100
         result.output_pdf = str(self.output_pdf_path(doc_id))
-        result.message = "翻译完成" if result.qa.overall_pass else "翻译完成（存在 QA 告警）"
+        if skipped_pages:
+            result.message = f"翻译完成（{len(skipped_pages)} 页排版校验未通过，已保留原文或既有译文）"
+        else:
+            result.message = "翻译完成" if result.qa.overall_pass else "翻译完成（存在 QA 告警）"
         await self._publish_completed(result)
         meta.status = "completed"
         meta.output_ready = True

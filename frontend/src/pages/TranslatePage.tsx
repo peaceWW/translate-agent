@@ -131,12 +131,13 @@ function DocumentReader({ docId }: { docId: string }) {
       </section>)}</div>
     </div>
     <div className="pdf-viewer-foot"><span>左右同页同步阅读</span><span>共 {meta?.page_count || 0} 页</span></div>
-    {(error || meta?.status === 'failed' || layout?.status === 'failed' || !!layout?.retained_blocks?.length || !!layout?.block_outcomes?.length) && <details className="reader-processing-details">
-      <summary>处理结果{error || meta?.status === 'failed' || layout?.status === 'failed' ? ' · 处理遇到问题' : layout?.retained_blocks?.length ? ` · ${layout.retained_blocks.length} 处保留原文` : ''}</summary>
+    {(error || meta?.status === 'failed' || layout?.status === 'failed' || !!layout?.retained_blocks?.length || !!layout?.block_outcomes?.length || !!layout?.page_failures?.length) && <details className="reader-processing-details">
+      <summary>处理结果{error || meta?.status === 'failed' || layout?.status === 'failed' ? ' · 处理遇到问题' : layout?.page_failures?.length ? ` · ${layout.page_failures.length} 页排版失败` : layout?.retained_blocks?.length ? ` · ${layout.retained_blocks.length} 处保留原文` : ''}</summary>
       {error && <p className="error" role="alert">{error}</p>}
       {meta?.status === 'failed' && <p className="error">{meta.message}</p>}
       {layout?.status === 'failed' && <p className="error">译文文件生成失败。{layout.details?.join('；')}</p>}
       {!!layout?.block_outcomes?.length && <p className="muted small">已完成 {layout.block_outcomes.filter(b => b.layout_status === 'inserted').length} 处翻译，{layout.block_outcomes.filter(b => b.layout_status === 'original_retained').length} 处保留原文{!!layout?.layout_condensations && `，${layout.layout_condensations} 处为适配版面已无损精简`}。</p>}
+      {layout?.page_failures?.map((f,i) => <p key={`pf-${i}`} className="error"><button className="text-button" onClick={() => goPage(f.page)}>第 {f.page} 页</button> · {f.reason}（整页排版失败，该页保留原文或既有译文）</p>)}
       {layout?.retained_blocks?.map((b,i) => <p key={i}><button className="text-button" onClick={() => goPage(b.page)}>第 {b.page} 页</button> · {b.reason}</p>)}
     </details>}
   </div>

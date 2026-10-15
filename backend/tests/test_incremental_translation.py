@@ -150,11 +150,14 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.agent.composer.compose_page = compose
         task = await self.begin()
         self.continue_second.set()
-        with self.assertRaisesRegex(ValueError, 'layout rejected'):
-            await task
-        self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages, [1])
-        self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks], [1])
-        self.assertFalse(self.agent.get_meta(self.doc_id).output_ready)
+        # 单页排版失败：该页不发布、不并入结果，但任务继续并正常完成。
+        result = await task
+        self.assertEqual(self.agent.get_meta(self.doc_id).status, 'completed')
+        self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages, [1, 3])
+        self.assertEqual([b.page for b in self.agent.get_result(self.doc_id).blocks], [1, 3])
+        self.assertEqual([entry['page'] for entry in result.layout_report['page_failures']], [2])
+        self.assertIn('layout rejected', result.layout_report['page_failures'][0]['reason'])
+        self.assertTrue(self.agent.get_meta(self.doc_id).output_ready)
 
     async def test_repair_only_reuses_valid_blocks_and_retries_unchanged(self):
         self.continue_second.set()
@@ -341,13 +344,43 @@ class IncrementalTranslationTests(unittest.IsolatedAsyncioTestCase):
         run=self.agent.begin_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
         with fitz.open(stream=previous,filetype='pdf') as old, fitz.open(self.agent.page_pdf_path(self.doc_id,1)) as current:
             self.assertEqual(old[0].get_pixmap().samples,current[0].get_pixmap().samples)
+        # 单页排版失败不再中断整个任务：跳过该页、保留旧译文，任务正常完成。
         with patch.object(self.agent.composer,'compose_page',side_effect=ValueError('layout rejected')):
-            with self.assertRaisesRegex(ValueError,'layout rejected'):
-                await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'),run_id=run)
+            result=await self.agent.run_translation(self.doc_id,TranslateRequest(pages=[1]),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'),run_id=run)
+        self.assertEqual(result.status,'completed')
+        self.assertEqual([entry['page'] for entry in result.layout_report['page_failures']],[1])
+        self.assertIn('layout rejected',result.layout_report['page_failures'][0]['reason'])
+        self.assertFalse(result.qa.overall_pass)
+        self.assertIn('排版校验未通过',result.message)
         self.assertEqual(self.agent.get_meta(self.doc_id).translated_pages,[1])
         self.assertEqual(self.agent.get_meta(self.doc_id).completed_pages,[])
         with patch.object(documents,'document_agent',self.agent):
             self.assertEqual(documents.preview_page(self.doc_id,1,'target',1.0,run).status_code,200)
+
+    async def test_page_compose_failure_skips_page_and_continues_remaining_pages(self):
+        self.continue_second.set()  # fixture 的 page-2 翻译 mock 在等这个事件
+        real=self.agent.composer.compose_page
+        def flaky(source_pdf,output_pdf,page_number,*args,**kwargs):
+            if page_number==1:
+                raise ValueError('保护区差异超阈值')
+            return real(source_pdf,output_pdf,page_number,*args,**kwargs)
+        with patch.object(self.agent.composer,'compose_page',side_effect=flaky):
+            result=await self.agent.run_translation(self.doc_id,TranslateRequest(),LLMConfig(model='mock-text', provider='custom', base_url='http://mock', translation_mode='text'))
+        meta=self.agent.get_meta(self.doc_id)
+        # 任务整体完成，失败页被跳过，其余页正常发布。
+        self.assertEqual(meta.status,'completed')
+        self.assertNotIn(1,meta.translated_pages)
+        self.assertNotIn(1,meta.completed_pages)
+        self.assertIn(2,meta.translated_pages)
+        self.assertEqual([entry['page'] for entry in result.layout_report['page_failures']],[1])
+        self.assertIn('保护区差异超阈值',result.layout_report['page_failures'][0]['reason'])
+        self.assertFalse(result.qa.overall_pass)
+        self.assertIn('排版校验未通过',result.message)
+        self.assertTrue(any('排版校验未通过已跳过' in detail for detail in result.qa.details))
+        # 输出全文中失败页保留原文。
+        with fitz.open(self.agent.source_pdf_path(self.doc_id)) as source, \
+             fitz.open(self.agent.output_pdf_path(self.doc_id)) as output:
+            self.assertEqual(source[0].get_pixmap().samples,output[0].get_pixmap().samples)
 
     async def test_legacy_page_metadata_uses_selection_not_document_length(self):
         import json

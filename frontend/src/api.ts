@@ -49,7 +49,7 @@ export type TranslateResult = {
   progress: number
   blocks: TranslatedBlock[]
   qa: QASummary
-  layout_report?: { version?: number; status?: string; translated_blocks?: number; protected_regions_checked?: number; layout_condensations?: number; retained_blocks?: {page: number; source_id: string; reason: string}[]; details?: string[]; coverage_counts?: Record<string, number>; block_outcomes?: {source_id: string; page: number; translation_status: string; layout_status: string; reason?: string; source_preview?: string}[] }
+  layout_report?: { version?: number; status?: string; translated_blocks?: number; protected_regions_checked?: number; layout_condensations?: number; page_failures?: {page: number; reason: string}[]; retained_blocks?: {page: number; source_id: string; reason: string}[]; details?: string[]; coverage_counts?: Record<string, number>; block_outcomes?: {source_id: string; page: number; translation_status: string; layout_status: string; reason?: string; source_preview?: string}[] }
   output_pdf?: string
   message: string
 }
