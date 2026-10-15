@@ -37,9 +37,9 @@ from app.services.pdf_text import (
 from app.services.pdf_artwork import visible_vector_regions
 from app.services.pdf_background import presentation_backgrounds
 
-LAYOUT_VERSION = 28
-# 正文字号比原文小两磅。同字号下中文全角字形比英文大，减两磅后更容易落进原框。
-BODY_FONT_REDUCE_PT = 0.0
+LAYOUT_VERSION = 29
+# 正文初始字号比原文小一磅，减少中文回填时的换行和溢出。
+BODY_FONT_REDUCE_PT = 1.0
 logger = logging.getLogger(__name__)
 
 # Overlap thresholds — relative to block area to avoid false positives from
@@ -335,7 +335,8 @@ def _shrink_away_from_locks(rect: fitz.Rect, locks: list[fitz.Rect], original: f
                     rect.x0 = max(rect.x0, lock.x1 + 1)
         if not hit:
             break
-    return rect.x1 - rect.x0 >= 24 and rect.y1 - rect.y0 >= 8
+    return (rect.x1 - rect.x0 >= 24 and rect.y1 - rect.y0 >= 8
+            and not any(_significant_overlap(rect, lock, _OVERLAP_RATIO_INITIAL) for lock in locks))
 
 
 def _body_line_right_limit(block: LayoutBlock, neighbours: list[LayoutBlock]) -> float:
@@ -586,7 +587,8 @@ class PDFComposerService:
                         for b in originals if _is_display_lock(b)
                     ]
                     number_rects = [fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
-                                    for b in originals if b.type.value == 'page_number']
+                                    for b in originals if b.type.value == 'page_number'
+                                    and abs((b.meta.get('text_direction') or [1, 0])[1]) < .01]
                     backgrounds, background_art = presentation_backgrounds(source[page_index])
                     image_rects = [
                         r for r in (fitz.Rect(i['bbox']) for i in source[page_index].get_image_info())
@@ -719,7 +721,11 @@ class PDFComposerService:
                             or is_terms_abbrev_key(block.text or '')
                             or is_terms_abbrev_key(preview_text)
                         )
-                        locks = list(hard_locks) if soft_exempt else list(hard_locks) + soft_locks
+                        # Native text can intentionally overlay a slide frame.
+                        # Preserve that source footprint; avoid new artwork only.
+                        block_locks = [r for r in hard_locks
+                                       if r not in background_art or not r.intersects(original_rect)]
+                        locks = block_locks if soft_exempt else block_locks + soft_locks
                         if not tb or not tb.translate or not tb.translated_text.strip() or tb.translated_text.startswith('[翻译失败:'):
                             detail = tb.qa.get('translation_reason') if tb else None
                             reason = f'翻译未通过：{detail}，已保留原文' if detail else '没有有效译文，已保留原文'
@@ -739,6 +745,8 @@ class PDFComposerService:
                             [fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1)
                              for b in originals
                              if b.source_id != block.source_id
+                             and abs((b.meta.get('text_direction') or [1, 0])[1]) < .01
+                             and fitz.Rect(b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1) not in backgrounds
                              and b.source_id not in {m.source_id for m in absorb_members.get(block.source_id, [])}]
                             + locks
                         )
@@ -805,7 +813,8 @@ class PDFComposerService:
                             size = unified_sizes['terms']
                         if style_locked and style.get("font_size"):
                             size = max(7.0, min(28.0, float(style["font_size"])))
-                        elif (
+                        source_size = float(block.meta.get('source_font_size') or size)
+                        if (
                             plan_preview.strategy_id == StrategyId.BODY_FLOW.value
                             and not plan_preview.toc
                             and not plan_preview.terms
@@ -891,7 +900,7 @@ class PDFComposerService:
                                     'strategy_id': plan.strategy_id,
                                     'layout_source': block.meta.get('layout_source'),
                                     'align': 'n/a',
-                                    'font_size_src': float(block.meta.get('source_font_size') or size),
+                                    'font_size_src': source_size,
                                     'font_size_used': size,
                                     'font_scale': 1.0,
                                     'line_height': 0,
@@ -908,7 +917,8 @@ class PDFComposerService:
                                 toc=toc,
                                 terms=terms,
                                 keep_breaks=keep_breaks,
-                                nowrap=(short_label or keep_breaks or keep_one_line) and not fields,
+                                nowrap=((short_label and '\n' not in block.text.strip())
+                                        or keep_breaks or keep_one_line) and not fields,
                                 inline_icons=_reflow_icons(block) or None,
                                 inline_styles=block.meta.get('inline_styles') or None,
                             )
@@ -923,7 +933,7 @@ class PDFComposerService:
                                 'strategy_id': plan.strategy_id,
                                 'layout_source': block.meta.get('layout_source'),
                                 'align': 'n/a',
-                                'font_size_src': float(block.meta.get('source_font_size') or size),
+                                'font_size_src': source_size,
                                 'font_size_used': size,
                                 'font_scale': 1.0,
                                 'line_height': 0,
@@ -990,7 +1000,9 @@ class PDFComposerService:
                                 (0.95, 1.05, None),   # −5% font + tight lines
                                 (0.90, 1.05, None),   # −10% font + tight lines
                                 (0.90, 1.00, None),   # −10% font + min lines
-                                (0.85, 1.00, None),   # −15% font + min lines — last resort
+                                (0.85, 1.00, None),
+                                (0.78, 1.00, None),
+                                (0.70, 1.00, None),
                             ]
                         fitted = False
                         missing_glyphs = False
@@ -1067,7 +1079,7 @@ class PDFComposerService:
                                 'strategy_id': plan.strategy_id,
                                 'layout_source': block.meta.get('layout_source'),
                                 'align': align,
-                                'font_size_src': float(block.meta.get('source_font_size') or size),
+                                'font_size_src': source_size,
                                 'font_size_used': best_adj_size,
                                 'font_scale': best_font_scale,
                                 'line_height': best_lh,
@@ -1090,7 +1102,7 @@ class PDFComposerService:
                             'strategy_id': plan.strategy_id,
                             'layout_source': block.meta.get('layout_source'),
                             'align': align,
-                            'font_size_src': float(block.meta.get('source_font_size') or size),
+                            'font_size_src': source_size,
                             'font_size_used': best_adj_size,
                             'font_scale': best_font_scale,
                             'line_height': best_lh,
@@ -1104,7 +1116,7 @@ class PDFComposerService:
                         })
                         css = best_css
                         floor = best_floor
-                        if best_adj_size < float(block.meta.get('source_font_size') or size) * .85:
+                        if best_adj_size < source_size * .85:
                             report['style_warnings'].append({
                                 'source_id': block.source_id, 'page': block.page,
                                 'reason': '字号缩小超过 15%，需核对可读性',
@@ -1121,22 +1133,37 @@ class PDFComposerService:
                                 continue
                             pair = _shrink_prepared_pair(item[1], other[1])
                             fits = pair is not None
+                            refitted = []
                             if pair:
                                 for entry, candidate in zip((item, other), pair):
-                                    with fitz.open() as trial:
-                                        tp = trial.new_page(width=page.rect.width, height=page.rect.height)
-                                        spare, _ = _insert_layout_html(tp, candidate, entry[2],
-                                            css=entry[3], scale_low=entry[4], archive=entry[6])
-                                        if spare < 0:
-                                            fits = False
+                                    initial_size = float(re.search(r'font-size:([\d.]+)pt', entry[3]).group(1))
+                                    minimum = float((entry[0].meta.get('style') or {}).get('min_font_size') or 7)
+                                    fitted_css = None
+                                    for factor in (1, .95, .90, .85, .78, .70):
+                                        candidate_size = max(minimum, initial_size * factor)
+                                        css_again = re.sub(r'font-size:[\d.]+pt', f'font-size:{candidate_size:.2f}pt', entry[3])
+                                        with fitz.open() as trial:
+                                            tp = trial.new_page(width=page.rect.width, height=page.rect.height)
+                                            spare, _ = _insert_layout_html(tp, candidate, entry[2],
+                                                css=css_again, scale_low=entry[4], archive=entry[6])
+                                        if spare >= 0:
+                                            fitted_css = css_again
+                                            break
+                                    if fitted_css is None:
+                                        fits = False
+                                    refitted.append((entry[0], candidate, entry[2], fitted_css,
+                                                     *entry[4:]))
                             if fits:
-                                prepared[i] = (item[0], pair[0], *item[2:])
-                                prepared[j] = (other[0], pair[1], *other[2:])
+                                prepared[i], prepared[j] = refitted
                                 for entry, box in zip((item, other), pair):
                                     for decision in report['layout_decisions']:
                                         if decision['source_id'] == entry[0].source_id:
                                             decision['bbox'] = tuple(box)
                                             decision['bbox_adjust'] = 'separate overlapping regions'
+                                            fitted_entry = prepared[i] if entry is item else prepared[j]
+                                            used = float(re.search(r'font-size:([\d.]+)pt', fitted_entry[3]).group(1))
+                                            decision['font_size_used'] = used
+                                            decision['font_scale'] = used / decision['font_size_src']
                             else:
                                 overlaps_small.update((item[0].source_id, other[0].source_id))
                     safe = []
@@ -1148,7 +1175,9 @@ class PDFComposerService:
                         # Second pass: shrink again vs HARD locks only (formulas/images/figures).
                         # Soft vector rules already ignored for terms/short labels above.
                         adjusted = fitz.Rect(rect)
-                        second_locks = list(hard_locks)
+                        source_box = fitz.Rect(block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1)
+                        second_locks = [r for r in hard_locks
+                                        if r not in background_art or not r.intersects(source_box)]
                         plan_again = resolve_compose_plan(block, text=block.text, source_text=block.text)
                         if (
                             plan_again.strategy_id == StrategyId.BODY_FLOW.value
@@ -1178,6 +1207,9 @@ class PDFComposerService:
                         removals = _glyph_redaction_rects(source_rects, raw_glyphs)
                         if not removals:
                             self._retain(report, safe_block, '无法确定原文字形清除范围，已保留原文')
+                            continue
+                        if any(removal.intersects(image) for removal in removals for image in image_rects):
+                            self._retain(report, safe_block, '原文字形位于受保护原图内，清除会改变原图显示，已保留原文')
                             continue
                         verified_safe.append(item)
                         for removal in removals:

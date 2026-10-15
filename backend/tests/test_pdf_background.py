@@ -40,6 +40,28 @@ class BackgroundTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _check_protected_pixels(source[0],target[0],[source[0].rect],report,1,allowed=[allowed])
 
+    def test_sparse_slide_ignores_rotated_watermarks_and_edge_chrome(self):
+        with self.page() as doc:
+            page = doc[0]
+            for rect in page.search_for('Example text'):
+                page.add_redact_annot(rect, fill=False)
+            page.apply_redactions(images=0, graphics=0)
+            page.insert_text((30, 100), 'One editable body line')
+            page.insert_text((30, 18), 'Title over colored frame')
+            page.insert_text((290, 260), 'Confidential watermark', rotate=90)
+            backgrounds, artwork = presentation_backgrounds(page)
+            self.assertEqual(backgrounds, [page.rect])
+            self.assertTrue(artwork)
+
+    def test_sparse_scanned_body_is_not_an_editable_background(self):
+        with self.page() as source:
+            scan = source[0].get_pixmap().tobytes('png')
+        with fitz.open() as doc:
+            page = doc.new_page(width=300, height=300)
+            page.insert_image(page.rect, stream=scan)
+            page.insert_text((30, 100), 'Example text')
+            self.assertEqual(presentation_backgrounds(page), ([], []))
+
     def test_password_required_is_reported(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'locked.pdf'

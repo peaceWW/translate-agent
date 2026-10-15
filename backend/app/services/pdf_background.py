@@ -7,8 +7,12 @@ def presentation_backgrounds(page):
     if page.rotation:
         return [], []
     lines = [fitz.Rect(line['bbox']) for b in page.get_text('dict')['blocks'] if b['type'] == 0
-             for line in b.get('lines', []) if any(s.get('text', '').strip() for s in line['spans'])]
-    if len(lines) < 3:
+             for line in b.get('lines', [])
+             if any(s.get('text', '').strip() for s in line['spans'])
+             and abs(line.get('dir', (1, 0))[1]) < .01
+             and line['bbox'][1] >= page.rect.height * .10
+             and line['bbox'][3] <= page.rect.height * .90]
+    if not lines:
         return [], []
     backgrounds, artwork = [], []
     for info in page.get_image_info(xrefs=True):
@@ -37,13 +41,16 @@ def presentation_backgrounds(page):
             if region.size and region.mean() >= .98:
                 eligible += 1
         # Edge watermarks can cross colored frames; only interior prose is relevant.
-        if eligible < 3 or eligible / len(lines) < .6:
+        if not eligible or eligible / len(lines) < .6:
             continue
         backgrounds.append(rect)
         for y in range(0,pix.height,16):
             for x in range(0,pix.width,16):
                 tile = white[y:y+16,x:x+16]
                 if 1-tile.mean() > .02:
-                    artwork.append(fitz.Rect(rect.x0+x/sx,rect.y0+y/sy,
-                        rect.x0+min(x+16,pix.width)/sx,rect.y0+min(y+16,pix.height)/sy))
+                    # Tile bounds include blank margins around thin frames. Only
+                    # lock the actual colored pixels, not nearby native text.
+                    ys, xs = np.where(~tile)
+                    artwork.append(fitz.Rect(rect.x0+(x+xs.min())/sx,rect.y0+(y+ys.min())/sy,
+                        rect.x0+(x+xs.max()+1)/sx,rect.y0+(y+ys.max()+1)/sy))
     return backgrounds, artwork

@@ -194,7 +194,9 @@ def rebuild_layout(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
-    if meta.status != "completed":
+    if meta.status != "completed" and not (
+        meta.status == "failed" and meta.translated_pages and document_agent.get_result(doc_id)
+    ):
         raise HTTPException(409, "请等待翻译完成后再重排")
     try:
         return document_agent.rebuild_layout(doc_id)

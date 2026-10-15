@@ -1,5 +1,6 @@
 """Shared glossary parsing and HTML formatting; no strategy dependencies."""
 import re
+from collections import Counter
 from html import escape
 
 _ABBREV_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9/+_-]{0,11}$")
@@ -114,7 +115,11 @@ def parse_terms_entries(text: str) -> list[tuple[str, str]]:
                 entries.append((key, " ".join(parts)))
         else:
             i += 1
-    return entries
+    # A flat list with adjacent keys can otherwise silently discard a prefix
+    # ("TSMCN22 PDK 使用指南" -> only "PDK 使用指南"). Such text is prose.
+    original = Counter(c for c in raw if c.isalnum())
+    parsed = Counter(c for key, value in entries for c in key + value if c.isalnum())
+    return [] if original - parsed else entries
 
 
 def format_terms_html(text: str) -> tuple[str, str]:

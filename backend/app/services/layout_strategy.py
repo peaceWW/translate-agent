@@ -510,11 +510,23 @@ def resolve_compose_plan(
     source_text: str | None = None,
 ) -> ComposePlan:
     """Use the bound style, with source-based safeguards for prose."""
+    if (block.type in {BlockType.TITLE, BlockType.SECTION}
+            and '\n' not in block.text.strip()
+            and float(block.meta.get('source_font_size') or block.meta.get('font_size_hint') or 0) >= 18):
+        return plan_from_strategy_id(StrategyId.HEADING.value)
     if is_wrapped_prose(block):
         return plan_from_strategy_id(StrategyId.BODY_FLOW.value)
     if field_rows(block.text):
         return plan_from_strategy_id(StrategyId.KEEP_BREAKS.value)
     sid = normalize_strategy_id(block.meta.get("strategy_id"))
+    style = block.meta.get("style")
+    bound_sid = normalize_strategy_id(str(style.get("strategy_id") or "")) if isinstance(style, dict) else sid
+    if (sid == StrategyId.TOC_TABLE.value or bound_sid == StrategyId.TOC_TABLE.value) and not re.search(
+        r'(?:[.．·…]{2,}|\s)\s*\d+\s*$', block.text, re.M,
+    ):
+        # Slide agenda/navigation entries have no page column. They must wrap
+        # like prose rather than fail the numbered-directory renderer.
+        return plan_from_strategy_id(StrategyId.BODY_FLOW.value)
     source = str(block.meta.get("layout_source") or "")
     try:
         conf = float(block.meta.get("layout_confidence") or 0.0)
@@ -553,6 +565,10 @@ _BODY_STYLE_DELTA_PT = 2.0
 
 
 def _style_family(block: LayoutBlock) -> str:
+    if (block.type in {BlockType.TITLE, BlockType.SECTION}
+            and '\n' not in block.text.strip()
+            and float(block.meta.get('source_font_size') or block.meta.get('font_size_hint') or 0) >= 18):
+        return 'heading'
     if is_wrapped_prose(block):
         return "body"
     if block.meta.get("chrome") == "header" or block.type == BlockType.HEADER:

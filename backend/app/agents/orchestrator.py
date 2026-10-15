@@ -835,9 +835,35 @@ class DocumentAgent:
         apply_terms(fresh, set(meta.translated_pages), meta.protected_terms)
         rebound = rebind_cached_translations(fresh, old, result.blocks)
         rebound = validate_page(fresh, rebound, meta.target_lang)
-        report = {}
-        self.composer.compose(self.source_pdf_path(doc_id), self.output_pdf_path(doc_id),
-                              fresh, rebound, report=report)
+        report = dict(version=LAYOUT_VERSION, status='passed', page_count=meta.page_count,
+                      translated_blocks=0, protected_regions_checked=0, absorbed_blocks=0,
+                      retained_blocks=[], details=[], layout_decisions=[], block_outcomes=[],
+                      pixel_warnings=[], style_warnings=[], coverage_counts={})
+        # Keep HTML / font resources bounded to one page, just as translation
+        # does. A whole-document insert_htmlbox session can exhaust native RAM.
+        stage = self._doc_dir(doc_id) / 'runs' / f'layout-rebuild-{uuid4().hex}'
+        page_files = [None] * meta.page_count
+        pages = sorted(set(meta.translated_pages))
+        for index, page in enumerate(pages, 1):
+            meta.current_page = page
+            meta.progress = 5 + 90 * (index - 1) / max(1, len(pages))
+            meta.message = f'正在逐页重排第 {page}/{meta.page_count} 页'
+            self._save_index()
+            page_report = {}
+            target = stage / f'page-{page}.pdf'
+            self.composer.compose_page(self.source_pdf_path(doc_id), target, page,
+                                       fresh, rebound, report=page_report)
+            page_files[page - 1] = target
+            for key in ('translated_blocks', 'protected_regions_checked', 'absorbed_blocks'):
+                report[key] += page_report.get(key, 0)
+            for key in ('retained_blocks', 'details', 'layout_decisions', 'block_outcomes',
+                        'pixel_warnings', 'style_warnings'):
+                report[key].extend(page_report.get(key, []))
+            for key, count in page_report.get('coverage_counts', {}).items():
+                report['coverage_counts'][key] = report['coverage_counts'].get(key, 0) + count
+        if report['retained_blocks'] or report['pixel_warnings'] or report['style_warnings']:
+            report['status'] = 'needs_review'
+        self.composer.assemble_pages(self.source_pdf_path(doc_id), self.output_pdf_path(doc_id), page_files)
         result.blocks = rebound
         self._layouts[doc_id] = fresh
         self.store.save_layout(doc_id, fresh)
@@ -851,6 +877,8 @@ class DocumentAgent:
         result.message = "重排完成" if report['status'] == 'passed' else "重排完成（部分区域保留原文，请核对）"
         self._save_result(result)
         meta.output_ready = True
+        meta.progress = 100
+        meta.current_page = None
         meta.message = result.message
         self._save_index()
         return result

@@ -15,6 +15,55 @@ from app.services.math_layout import (
 
 
 class PDFLayoutTests(unittest.TestCase):
+    def test_product_heading_never_loses_prefix_to_glossary_parser(self):
+        from app.services.layout_strategy import resolve_compose_plan, parse_terms_entries
+        block = LayoutBlock(source_id='heading', page=1, type=BlockType.SECTION,
+            bbox=BBox(x0=30, y0=20, x1=290, y1=52), text='TSMCN22 PDK Usage Guide',
+            meta={'source_font_size': 32, 'style': {'locked': True, 'strategy_id': 'terms_rows'}})
+        self.assertFalse(resolve_compose_plan(block).terms)
+        self.assertEqual(parse_terms_entries('TSMCN22 PDK 使用指南'), [])
+
+    def test_lock_shrink_rejects_remaining_image_overlap(self):
+        from app.services.pdf_composer import _shrink_away_from_locks
+        original = fitz.Rect(110, 110, 170, 130)
+        candidate = fitz.Rect(original)
+        self.assertFalse(_shrink_away_from_locks(candidate, [fitz.Rect(100, 100, 200, 200)], original))
+
+    def test_multiline_label_can_wrap_translation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page(width=300, height=300)
+                page.insert_text((30, 60), 'Parallel devices', fontsize=12)
+                page.insert_text((30, 75), 'and fingers', fontsize=12)
+                doc.save(source)
+            block = LayoutBlock(source_id='label', page=1, type=BlockType.PARAGRAPH,
+                bbox=BBox(x0=30, y0=48, x1=130, y1=80), text='Parallel devices\nand fingers',
+                meta={'strategy_id': 'short_nowrap', 'font_size_hint': 12,
+                      'line_rects': [[30, 48, 130, 65], [30, 65, 130, 80]],
+                      'style': {'locked': True, 'strategy_id': 'short_nowrap',
+                                'font_size': 12, 'single_line': False, 'min_font_size': 8.4}})
+            translated = TranslatedBlock(source_id='label', page=1, type=block.type,
+                source_text=block.text, translated_text='并联器件的数量以及每个器件的栅指数', translate=True)
+            report = {}
+            output = root / 'target.pdf'
+            PDFComposerService().compose(source, output, [block], [translated], report=report)
+            self.assertEqual(report['translated_blocks'], 1)
+            self.assertEqual(report['retained_blocks'], [])
+            with fitz.open(output) as doc:
+                self.assertIn('并联器件', doc[0].get_text().replace(' ', ''))
+
+    def test_slide_agenda_without_page_numbers_uses_body_layout(self):
+        from app.services.layout_strategy import resolve_compose_plan
+        block = LayoutBlock(source_id='agenda', page=1, type=BlockType.PARAGRAPH,
+            bbox=BBox(x0=30, y0=50, x1=250, y1=75), text='Appendix A – Abutment',
+            meta={'strategy_id': 'toc_table', 'layout_source': 'llm',
+                  'layout_confidence': 1, 'style': {'locked': True, 'strategy_id': 'toc_table'}})
+        self.assertFalse(resolve_compose_plan(block).toc)
+        block.text = 'Appendix A – Abutment .... 12'
+        self.assertTrue(resolve_compose_plan(block).toc)
+
     def fixture(self, root):
         path = root / 'source.pdf'
         with fitz.open() as doc:
