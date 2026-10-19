@@ -11,6 +11,9 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from app.agents.orchestrator import document_agent
+from app.application.documents import DocumentApplication
+from app.services.blocking import run_blocking
+from app.services.document_state import RUNNING
 from app.services.pdf_runtime import serialized_pdf
 from app.services.task_repository import DocumentBusy
 from app.services.pdf_composer import LAYOUT_VERSION
@@ -30,21 +33,15 @@ async def upload_document(request: Request, file: UploadFile = File(...)):
     if len(content) > 100 * 1024 * 1024:
         raise HTTPException(400, "文件不能超过 100MB")
     try:
-        meta = await document_agent.save_upload(file.filename, content, current_user(request)['id'])
+        use_case = DocumentApplication(document_agent, lambda: AccountRepository(engine))
+        return await use_case.upload(file.filename, content, current_user(request)['id'])
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if document_agent.object_files.enabled:
-        return meta
-    try:
-        AccountRepository(engine).add_owner(meta.doc_id, current_user(request)['id'])
-    except Exception:
-        document_agent.delete_doc(meta.doc_id)
-        raise
-    return meta
+
 
 
 @router.get("")
-async def list_documents(request: Request):
+def list_documents(request: Request):
     ids = AccountRepository(engine).document_ids(current_user(request)['id'])
     return [m for m in document_agent.list_docs() if m.doc_id in ids]
 
@@ -63,10 +60,9 @@ async def delete_document(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
-    if meta.status in {'queued','parsing','annotating','translating','qa','composing'}:
+    if meta.status in RUNNING:
         raise HTTPException(409, '翻译正在运行，请完成后删除')
-    await asyncio.to_thread(document_agent.delete_doc, doc_id)
-    AccountRepository(engine).forget_owner(doc_id)
+    await DocumentApplication(document_agent, lambda: AccountRepository(engine)).delete(doc_id)
     return {"ok": True, "doc_id": doc_id}
 
 
@@ -85,13 +81,15 @@ async def translate_document(doc_id: str, req: TranslateRequest, request: Reques
     if not meta:
         raise HTTPException(404, "文档不存在")
 
-    if meta.status in {"queued", "parsing", "annotating", "translating", "qa", "composing"}:
+    if meta.status in RUNNING:
         raise HTTPException(409, "该文档正在翻译，请等待完成")
-    config = user_config(current_user(request)['id']).model_copy(deep=True)
-    config.protected_terms = term_snapshot(current_user(request)['id'])
+    user_id = current_user(request)['id']
+    config = (await run_blocking(user_config, user_id)).model_copy(deep=True)
+    config.protected_terms = await run_blocking(term_snapshot, user_id)
 
     try:
-        run_id = document_agent.begin_translation(doc_id, req, config)
+        agent = document_agent.resolve() if hasattr(document_agent, "resolve") else document_agent
+        run_id = await DocumentApplication(agent, lambda: AccountRepository(engine)).start(doc_id, req, config)
     except DocumentBusy:
         raise
     except ValueError as exc:
@@ -99,13 +97,13 @@ async def translate_document(doc_id: str, req: TranslateRequest, request: Reques
 
     async def _run() -> None:
         try:
-            await document_agent.run_translation(doc_id, req, config, run_id)
+            await agent.run_translation(doc_id, req, config, run_id)
         except Exception:
             # The agent records failure while preserving already-published pages.
             pass
 
     # A real task handle (not BackgroundTasks) so POST /cancel can stop it.
-    asyncio.create_task(_run())
+    agent.track_task(asyncio.create_task(_run()))
     return meta
 
 
@@ -114,7 +112,7 @@ async def cancel_translation(doc_id: str):
     if not document_agent.get_meta(doc_id):
         raise HTTPException(404, "文档不存在")
     try:
-        return document_agent.stop_translation(doc_id)
+        return await run_blocking(document_agent.stop_translation, doc_id)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -149,7 +147,7 @@ async def get_result(doc_id: str):
 
 @router.get("/{doc_id}/source.pdf")
 async def download_source(doc_id: str):
-    path = await asyncio.to_thread(document_agent.source_pdf_path, doc_id)
+    path = await run_blocking(document_agent.source_pdf_path, doc_id)
     if not path.exists():
         raise HTTPException(404, "源文件不存在")
     return FileResponse(path, media_type="application/pdf", filename="source.pdf")
@@ -162,7 +160,7 @@ async def download_translated(doc_id: str):
         raise HTTPException(404, "当前任务的译文 PDF 尚未生成")
     path = document_agent.output_pdf_path(doc_id)
     if document_agent.object_files.enabled:
-        path = await asyncio.to_thread(document_agent.object_files.materialize, doc_id, path, 'translated')
+        path = await run_blocking(document_agent.object_files.materialize, doc_id, path, 'translated')
     if not path.exists():
         raise HTTPException(404, "译文 PDF 尚未生成")
     original = re.split(r'[/\\]', meta.filename)[-1]
@@ -185,7 +183,7 @@ async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody, 
         source_lang=body.source_lang,
         target_lang=body.target_lang,
         manual_text=body.manual_text,
-        config=user_config(current_user(request)["id"]),
+        config=await run_blocking(user_config, current_user(request)["id"]),
     )
     if not tb:
         raise HTTPException(404, "块不存在或尚未翻译")
@@ -194,14 +192,14 @@ async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody, 
 
 @router.post("/chat")
 async def chat(req: ChatRequest, request: Request):
-    require_owner(current_user(request)['id'], req.doc_id)
+    await run_blocking(require_owner, current_user(request)['id'], req.doc_id)
     if not document_agent.get_meta(req.doc_id):
         raise HTTPException(404, "文档不存在")
-    return await document_agent.chat(req, config=user_config(current_user(request)["id"]))
+    return await document_agent.chat(req, config=await run_blocking(user_config, current_user(request)["id"]))
 
 
 @router.post("/{doc_id}/rebuild-layout")
-def rebuild_layout(doc_id: str):
+async def rebuild_layout(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
@@ -210,7 +208,8 @@ def rebuild_layout(doc_id: str):
     ):
         raise HTTPException(409, "请等待翻译完成后再重排")
     try:
-        return document_agent.rebuild_layout(doc_id)
+        async with document_agent.operation():
+            return await run_blocking(document_agent.rebuild_layout, doc_id)
     except DocumentBusy:
         raise
     except ValueError as exc:

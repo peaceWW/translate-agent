@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     # dominate wall time. Measured runs saturated at ~2 in-flight requests with
     # the old defaults (page 2 / llm 3); 4 pages × ~2 serial calls each keeps
     # the 6-request LLM budget busy without unbounded API pressure.
+    snapshot_max_pending: int = Field(default=32, ge=1, le=1024)
     page_concurrency: int = Field(default=4, ge=1, le=8)
     page_prefetch: int = Field(default=8, ge=1, le=24)
     semantic_concurrency: int = Field(default=4, ge=1, le=8)
@@ -81,6 +82,4 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
-    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
-    settings.outputs_dir.mkdir(parents=True, exist_ok=True)
     return settings

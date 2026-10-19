@@ -3,12 +3,13 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from app.services.pdf_runtime import serialized_pdf
 
 class DocumentBusy(ValueError):
     pass
 
 
-RUNNING = frozenset({'queued', 'parsing', 'annotating', 'translating', 'qa', 'composing'})
+from app.services.document_state import RUNNING
 
 
 def atomic_json(path: Path, value):
@@ -52,6 +53,7 @@ class TaskRepository:
     def save_layout(self, doc_id, blocks):
         atomic_json(self.document_dir(doc_id) / 'layout.json', [b.model_dump() for b in blocks])
 
+    @serialized_pdf
     def valid_published_pages(self, meta, pages=None):
         import fitz
         valid = []

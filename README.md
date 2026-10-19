@@ -48,7 +48,7 @@
 
 ## 项目架构（当前实现）
 
-这是带有分层目录的单体应用：浏览器调用 HTTP API，API 使用全局 `DocumentAgent` 实例编排任务；PDF、模型和存储能力以 Python 模块集成。目录体现职责分组；任务仓储、账户/文件数据访问、HTTP 认证、文件发布及 PDF 保护校验已分离，并有静态边界/无循环测试。编排与算法仍在同一进程，没有引入完整领域驱动架构。
+这是带有分层目录的单体应用：浏览器调用 HTTP API，API 通过惰性 `DocumentAgent` 兼容门面访问应用实例并编排任务；PDF、模型和存储能力以 Python 模块集成。目录体现职责分组；任务仓储、账户/文件数据访问、HTTP 认证、文件发布及 PDF 保护校验已分离，并有静态边界/无循环测试。编排与算法仍在同一进程，没有引入完整领域驱动架构。
 
 ```mermaid
 flowchart TD
@@ -57,7 +57,7 @@ flowchart TD
     Auth --> Accounts[AccountRepository]
     API --> Accounts
     Accounts --> DB[(SQLite 或 MySQL)]
-    API -->|BackgroundTasks 进程内执行| Agent[DocumentAgent]
+    API -->|asyncio.create_task 进程内执行| Agent[DocumentAgent]
     Agent --> Parser[PDFParser 与 pdf_regions]
     Parser --> Blocks[LayoutBlock 与原文坐标]
     Blocks --> Pipeline[有界页面准备与按序发布]
@@ -115,7 +115,7 @@ flowchart TD
 ### 翻译处理流程
 
 1. **上传与归属**：检查 PDF、文件大小、打开密码和页数，保存源文件并关联当前用户；上传本身不启动翻译。S3 模式还上传原文并校验。
-2. **启动与解析**：校验所选页码，固定个人配置和术语快照，生成运行 ID；后台任务解析原文，产生文字、行框、字号、图片和区域元数据。当前编排仍解析全文，所选页限制作用于后续翻译和排版。
+2. **启动与解析**：校验所选页码，固定个人配置和术语快照，生成运行 ID；后台任务解析原文，产生文字、行框、字号、图片和区域元数据。当前编排将所选页传入解析器，仅解析本次选中的页面，后续翻译和排版沿用该范围。
 3. **识别样式**：使用规则处理明确的结构，对不确定区域结合页面图像进行模型判断，生成样式及排版策略。
 4. **翻译区块**：显式选择视觉或自动模式命中视觉模型判定时采用页面视觉翻译；否则使用文本流程。通过区块 ID 将译文绑定回原区域。
 5. **校验与回退**：检查空译文、遗漏、受保护内容及结构；对问题区域尝试文本回退或修复，记录仍未解决的问题。
@@ -466,3 +466,13 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 原 README 标注 MIT；当前未发现独立 LICENSE 文件，授权文本及第三方依赖许可需维护者确认。
 
 > 仓库管理：根目录 docs/ 为本地文档目录，不随 Git 提交；上述本地文档仅在保留了该目录的工作区可用。用户数据、临时诊断结果和构建缓存同样不入库。
+
+## 项目文档与协作入口
+
+初始化核对日期：2026-10-16。[AI 工作入口](AGENTS.md) · [业务](docs/business/BUSINESS.md) · [架构](docs/architecture/ARCHITECTURE.md) · [长期测试基线](docs/testing/TESTING.md) · [运行手册](docs/operations/OPERATIONS.md) · [六阶段流程](docs/process/lifecycle.md) · [技能清单](docs/skill-management/installed-skills.md) · [文档审计](docs/document-audit.md) · [初始化报告](docs/document-generation-report.md)。
+
+当前 `.gitignore` 保留 `/docs/` 忽略规则，以上 docs 内容仅在本地保存，需单独备份。本文历史提及的中文设计文档及 ADR 在当前工作区缺失，不能作为可读取的已验证依据；当前事实以新主文档及源码证据为准。
+
+### CHG-001 单体架构优化（本地已验收，未部署）
+
+生命周期、页面准备、按序翻译流程与发布拆分到 `backend/app/application/`，排版规划提取到 `services/compose_strategies.py`。新增有序快照、取消收尾、惰性构造与应用关闭管理，保留当前 HTTP 接口、JSON 格式和单 worker 约束。`SNAPSHOT_MAX_PENDING` 默认 32。前端核心 DTO/状态通过 `scripts/generate_contracts.py` 生成，使用后端解释器运行，`--check` 检查漂移。完整验证和已知取舍见 [CHG-001](docs/changes/CHG-001/testing.md)。

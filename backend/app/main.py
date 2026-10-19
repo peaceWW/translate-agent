@@ -6,7 +6,7 @@ from app.core.config import get_settings
 from app.core.logging_setup import setup_logging
 
 # BACKEND_LOG selects the CI/service destination; local startup uses .runtime.
-setup_logging()
+# Configured when the application starts, not while importing route schemas.
 
 settings = get_settings()
 
@@ -16,14 +16,23 @@ from app.services.task_repository import WorkspaceLease, DocumentBusy
 
 @asynccontextmanager
 async def lifespan(app):
+    setup_logging()
     lease = WorkspaceLease(settings.data_dir)
     lease.acquire()
     try:
         from app.services.accounts import reset_all_model_configs
-        reset_all_model_configs()
+        from app.services.blocking import run_blocking
+        await run_blocking(reset_all_model_configs)
         # Reload only after gaining the writer lease, then reconcile interrupted work.
-        documents.document_agent.startup()
-        yield
+        agent = documents.document_agent.resolve() if hasattr(documents.document_agent, "resolve") else documents.document_agent
+        app.state.document_agent = agent
+        await run_blocking(agent.startup)
+        try:
+            yield
+        finally:
+            await agent.shutdown()
+            if hasattr(documents.document_agent, "reset"):
+                documents.document_agent.reset()
     finally:
         lease.release()
 

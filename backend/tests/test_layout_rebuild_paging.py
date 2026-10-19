@@ -24,6 +24,8 @@ class LayoutRebuildPagingTests(unittest.TestCase):
         agent.composer = Mock()
         agent.composer.compose.side_effect = AssertionError('Whole-document composition is forbidden')
         agent.store = Mock()
+        agent.writer = Mock()
+        agent.writer.write.side_effect = lambda fn, *args: fn(*args)
         agent.qa = Mock()
         agent.qa.check.return_value = QASummary()
         agent._layouts = {}

@@ -1,58 +1,8 @@
-export type DocumentMeta = {
-  oss_upload_status?: string
-  oss_upload_message?: string
-  oss_object_key?: string | null
-  selected_pages?: number[] | null
-  translation_model?: string
-  translation_provider?: string
-  output_ready?: boolean
-  translation_run_id?: string | null
-  completed_pages?: number[]
-  translated_pages?: number[]
-  current_page?: number | null
-  doc_id: string
-  filename: string
-  page_count: number
-  status: string
-  progress: number
-  source_lang: string
-  target_lang: string
-  created_at: string
-  message: string
-}
+import type { DocumentMeta, TranslatedBlock, TranslateResult as WireTranslateResult } from './generatedContract'
+export type { DocumentMeta, QASummary, TranslatedBlock } from './generatedContract'
 
-export type TranslatedBlock = {
-  source_id: string
-  page: number
-  type: string
-  source_text: string
-  translated_text: string
-  translate: boolean
-  protected_hits: string[]
-  qa: Record<string, unknown>
-}
-
-export type QASummary = {
-  numeric_fidelity: boolean
-  unit_fidelity: boolean
-  formula_fidelity: boolean
-  citation_fidelity: boolean
-  missing_paragraphs: number
-  overall_pass: boolean
-  details: string[]
-}
-
-export type TranslateResult = {
-  translation_run_id?: string | null
-  doc_id: string
-  status: string
-  progress: number
-  blocks: TranslatedBlock[]
-  qa: QASummary
-  layout_report?: { version?: number; status?: string; translated_blocks?: number; protected_regions_checked?: number; layout_condensations?: number; page_failures?: {page: number; reason: string}[]; retained_blocks?: {page: number; source_id: string; reason: string}[]; details?: string[]; coverage_counts?: Record<string, number>; block_outcomes?: {source_id: string; page: number; translation_status: string; layout_status: string; reason?: string; source_preview?: string}[] }
-  output_pdf?: string
-  message: string
-}
+export type LayoutReport = { version?: number; status?: string; translated_blocks?: number; protected_regions_checked?: number; layout_condensations?: number; page_failures?: {page: number; reason: string}[]; retained_blocks?: {page: number; source_id: string; reason: string}[]; details?: string[]; coverage_counts?: Record<string, number>; block_outcomes?: {source_id: string; page: number; translation_status: string; layout_status: string; reason?: string; source_preview?: string}[] }
+export type TranslateResult = WireTranslateResult<LayoutReport>
 
 export type LLMConfig = {
   translation_mode?: 'auto' | 'text' | 'vision'

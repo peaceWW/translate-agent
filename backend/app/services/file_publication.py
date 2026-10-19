@@ -81,22 +81,17 @@ class UploadCoordinator:
         return self._end_upload(doc_id, run_id, row, error, required)
 
     async def upload_async(self, doc_id, path=None, *, required=False):
-        run_id, path = self._begin_upload(doc_id, path)
-        # Shield the underlying worker: cancellation must not let another run
-        # overwrite its file/object while the network operation is still active.
-        worker = asyncio.create_task(asyncio.to_thread(self.publisher.upload, doc_id, path))
-        row, error, cancelled = None, None, False
-        try:
-            row = await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            cancelled = True
+        from app.services.blocking import drain_on_cancel, run_blocking
+
+        async def publish():
+            run_id, output = await run_blocking(self._begin_upload, doc_id, path)
+            row, error = None, None
             try:
-                row = await worker
+                row = await run_blocking(self.publisher.upload, doc_id, output)
             except Exception as exc:
                 error = exc
-        except Exception as exc:
-            error = exc
-        meta = self._end_upload(doc_id, run_id, row, error, required)
-        if cancelled:
-            raise asyncio.CancelledError()
-        return meta
+            return await run_blocking(self._end_upload, doc_id, run_id, row, error, required)
+
+        # The entire publication, including its state checkpoint, settles even
+        # if the HTTP/run task is cancelled repeatedly during shutdown.
+        return await drain_on_cancel(publish())

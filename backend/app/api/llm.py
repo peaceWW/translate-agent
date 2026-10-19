@@ -3,6 +3,7 @@ from app.models.schemas import LLMConfig
 from app.services.llm import LLMService
 from app.api.auth import current_user
 from app.services.accounts import user_config, save_user_config
+from app.services.blocking import run_blocking
 
 router = APIRouter(prefix='/api/llm', tags=['personal models'], dependencies=[Depends(current_user)])
 service = LLMService()
@@ -38,7 +39,7 @@ async def model_health(force: bool = False):
 
 @router.get('/config')
 @router.get('/config/raw', deprecated=True)
-async def get_config(user=Depends(current_user)):
+def get_config(user=Depends(current_user)):
     return masked(service.normalize_config(user_config(user['id'])))
 
 
@@ -54,11 +55,11 @@ def resolve(config, user):
 
 
 @router.put('/config')
-async def save_config(config: LLMConfig, user=Depends(current_user)):
+def save_config(config: LLMConfig, user=Depends(current_user)):
     cfg = resolve(config,user)
     save_user_config(user['id'], cfg)
     return masked(cfg)
 
 @router.post('/test')
 async def test_connection(config: LLMConfig | None = None, user=Depends(current_user)):
-    return await service.test_connection(resolve(config, user))
+    return await service.test_connection(await run_blocking(resolve, config, user))
