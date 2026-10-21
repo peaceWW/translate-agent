@@ -1,5 +1,5 @@
 [Unit]
-Description=AcademicTranslate Agent API and Web (9010)
+Description=AcademicTranslate Agent API and Web (loopback 9011)
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/data/jenkins/academic-translate/current/backend/app/web.py
@@ -18,7 +18,7 @@ Environment=CJK_SANS_BOLD=/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc
 Environment=CJK_SERIF_REGULAR=/usr/share/fonts/google-noto-cjk/NotoSerifCJK-Regular.ttc
 Environment=CJK_SERIF_BOLD=/usr/share/fonts/google-noto-cjk/NotoSerifCJK-Bold.ttc
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/data/jenkins/academic-translate/current/.venv/bin/python -m uvicorn app.web:app --host 0.0.0.0 --port 9010 --workers 1
+ExecStart=/data/jenkins/academic-translate/current/.venv/bin/python -m uvicorn app.web:app --host 127.0.0.1 --port 9011 --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=300

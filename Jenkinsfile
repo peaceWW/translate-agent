@@ -15,7 +15,7 @@ pipeline {
     parameters {
         booleanParam(name: 'DEPLOY', defaultValue: true, description: '构建并部署到当前 Linux 节点；关闭则仅构建测试')
         string(name: 'TARGET_HOST', defaultValue: 'sh-AI-WS121', description: '部署前核对主机名，防止部署到错误节点')
-        string(name: 'APP_PORT', defaultValue: '9010', description: '前端与 API 共用端口')
+        string(name: 'APP_PORT', defaultValue: '9011', description: '仅回环后端端口；HTTPS9010由Nginx提供')
         string(name: 'PYTHON_BIN', defaultValue: 'python3.13', description: '节点上的 Python 3.13 可执行程序')
     }
     stages {
