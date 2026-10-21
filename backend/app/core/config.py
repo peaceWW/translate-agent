@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
-from pydantic import Field
+from pydantic import Field, model_validator
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,6 +16,15 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     app_public_url: str = ""
     oidc_session_seconds: int = Field(default=300, ge=30, le=300)
+    portal_login_url: str = ""
+    portal_allowed_origin: str = "https://192.168.21.121:5050"
+
+    @model_validator(mode='after')
+    def validate_portal_login(self):
+        if self.portal_login_url:
+            portal_login_url(self)
+        return self
+
     database_url: str = ""
     storage_backend: str = Field(default="local", pattern="^(local|s3)$")
     upload_translated_to_oss: bool = False
@@ -84,6 +94,20 @@ class Settings(BaseSettings):
     @property
     def config_path(self) -> Path:
         return self.data_dir / "llm_config.json"
+
+
+def portal_login_url(settings):
+    # Deployment-controlled origin allowlist. Request parameters never select the destination.
+    target, origin = urlsplit(settings.portal_login_url), urlsplit(settings.portal_allowed_origin)
+    if (origin.scheme != 'https' or not origin.hostname or origin.username or origin.password
+        or origin.path or origin.query or origin.fragment
+        or target.scheme != 'https' or target.netloc != origin.netloc
+        or target.username or target.password or target.path != '/signin'
+        or target.query != 'reauth=1' or target.fragment
+        or any(ord(c) <= 32 for c in settings.portal_login_url+settings.portal_allowed_origin)
+        or chr(92) in settings.portal_login_url+settings.portal_allowed_origin):
+        raise ValueError('PORTAL_LOGIN_URL must be the allowed HTTPS portal /signin?reauth=1')
+    return settings.portal_login_url
 
 
 @lru_cache

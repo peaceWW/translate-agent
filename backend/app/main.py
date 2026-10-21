@@ -17,6 +17,9 @@ from app.services.task_repository import WorkspaceLease, DocumentBusy
 @asynccontextmanager
 async def lifespan(app):
     setup_logging()
+    if settings.auth_mode == 'sso' and settings.oidc_client_id:
+        from app.core.config import portal_login_url
+        portal_login_url(settings)
     lease = WorkspaceLease(settings.data_dir)
     lease.acquire()
     try:

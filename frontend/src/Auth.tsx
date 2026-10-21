@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { request } from './api'
 
 type User = { id: string; username: string; display_name: string }
@@ -14,6 +14,8 @@ export default function Auth({ children }: { children: ReactNode }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
+  const loggingOut = useRef(false)
+  const logoutAttempted = useRef(false)
   function enter() {
     const target = location.pathname + location.search + location.hash
     location.assign('/api/auth/oidc/login?returnTo=' + encodeURIComponent(target))
@@ -30,7 +32,9 @@ export default function Auth({ children }: { children: ReactNode }) {
       } else if (response.status === 401) {
         setUser(null)
         if (c.mode === 'sso') {
-          if (new URLSearchParams(location.search).has('auth_error')) {
+          if (logoutAttempted.current) {
+            setError('退出结果尚未确认，请重试统一退出或联系管理员。')
+          } else if (new URLSearchParams(location.search).has('auth_error')) {
             setError('统一登录未完成，请重试或联系管理员。')
           } else {
             enter()
@@ -63,14 +67,17 @@ export default function Auth({ children }: { children: ReactNode }) {
     } finally { setBusy(false) }
   }
   async function logout() {
+    if (loggingOut.current) return
+    loggingOut.current = true
+    logoutAttempted.current = true
     setBusy(true)
     try {
       const result = await request<{ logout_url?: string }>('/api/auth/logout', { method: 'POST' })
       setUser(null)
       location.assign(result.logout_url || '/api/auth/oidc/logged-out')
     } catch {
-      setError('退出失败，请重试。')
-    } finally { setBusy(false) }
+      setError('退出结果尚未确认，请重试或联系管理员。')
+    } finally { loggingOut.current = false; setBusy(false) }
   }
   if (loading) return <main className="page" role="status">正在验证登录状态…</main>
   if (!user) return <main className="auth-page"><section className="auth-card">
@@ -83,10 +90,11 @@ export default function Auth({ children }: { children: ReactNode }) {
       <button className="btn primary" disabled={busy}>登录</button>
     </form> : <>
       <p>通过企业统一身份进入个人翻译空间。</p>
-      <button className="btn primary" onClick={config ? enter : () => { void load() }} disabled={busy}>重新登录</button>
+      <button className="btn primary" onClick={logoutAttempted.current ? () => location.assign('/api/auth/oidc/logged-out') : config ? enter : () => { void load() }} disabled={busy}>{logoutAttempted.current ? '处理统一退出' : '重新登录'}</button>
     </>}
   </section></main>
   return <Context.Provider value={{ user, logout: () => { void logout() } }}>
+    {busy && <div role="status" aria-live="polite" className="notice">正在退出统一登录…</div>}
     {error && <div role="alert" className="error notice">{error}</div>}{children}
   </Context.Provider>
 }

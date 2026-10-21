@@ -3,7 +3,7 @@ from sqlalchemy import MetaData, Table, Column, Integer, String, select, inspect
 
 versions = Table('schema_versions', MetaData(), Column('version', Integer, primary_key=True),
                  Column('description', String(200), nullable=False))
-LATEST_VERSION = 2
+LATEST_VERSION = 3
 
 
 def upgrade(engine, metadata):
@@ -30,3 +30,8 @@ def upgrade(engine, metadata):
             metadata.tables[name].create(engine, checkfirst=True)
         with engine.begin() as db:
             db.execute(versions.insert().values(version=2, description='OIDC identities, sessions and single-use transactions'))
+
+    if 3 not in applied:
+        metadata.tables['oidc_logout_transactions'].create(engine, checkfirst=True)
+        with engine.begin() as db:
+            db.execute(versions.insert().values(version=3, description='Browser-bound single-use OIDC logout transactions'))

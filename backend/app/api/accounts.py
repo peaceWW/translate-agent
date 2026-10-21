@@ -85,18 +85,8 @@ async def logout(request: Request, response: Response):
     from app.core.config import get_settings
     settings = get_settings()
     if settings.auth_mode == 'sso':
-        from app.services.oidc_repository import OIDCRepository
-        from app.services.oidc_client import provider, configured
-        from urllib.parse import urlencode
-        OIDCRepository(engine).remove(digest)
-        try:
-            _, metadata = await provider(settings)
-            return {'ok':True, 'logout_url':metadata['end_session_endpoint']+'?'+urlencode({
-                'client_id':settings.oidc_client_id,
-                'post_logout_redirect_uri':configured(settings)+'/api/auth/oidc/logged-out'})}
-        except Exception:
-            # Local revocation already succeeded, but do not claim global logout.
-            return {'ok':True, 'logout_url':'/api/auth/oidc/logged-out?global_logout_failed=1'}
+        from app.api.oidc import begin_logout
+        return await begin_logout(request, response, settings)
     return {'ok': True}
 
 @glossary.get('')

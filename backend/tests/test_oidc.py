@@ -23,7 +23,8 @@ class OIDCTests(unittest.TestCase):
         upgrade(self.db, metadata)
         self.repo = OIDCRepository(lambda:self.db)
         self.settings = Settings(auth_mode='sso', oidc_issuer_uri='https://id.example/realms/company',
-            oidc_client_id='translate',oidc_client_secret='test-secret',app_public_url='https://translate.example')
+            oidc_client_id='translate',oidc_client_secret='test-secret',app_public_url='https://translate.example',
+            portal_allowed_origin='https://portal.example',portal_login_url='https://portal.example/signin?reauth=1')
         self.patchers = [patch('app.services.accounts.engine', return_value=self.db),
             patch('app.api.accounts.engine',return_value=self.db),
             patch('app.core.config.get_settings',return_value=self.settings),
@@ -120,7 +121,7 @@ class OIDCTests(unittest.TestCase):
     def test_migration_idempotent_and_refuses_future(self):
         upgrade(self.db,metadata)
         with self.db.begin() as db:
-            self.assertEqual(list(db.execute(select(versions.c.version)).scalars()),[1,2])
+            self.assertEqual(list(db.execute(select(versions.c.version)).scalars()),[1,2,3])
             db.execute(versions.insert().values(version=999,description='future'))
         with self.assertRaises(RuntimeError):upgrade(self.db,metadata)
 
@@ -133,7 +134,94 @@ class OIDCTests(unittest.TestCase):
         with patch('app.services.oidc_client.provider',AsyncMock(return_value=(self.remote,self.metadata))):
             result=self.client.post('/api/auth/logout')
         self.assertIn('https://id.example/logout?',result.json()['logout_url'])
-        self.assertIn('已退出登录',self.client.get('/api/auth/oidc/logged-out').text)
+        self.assertEqual(self.client.get('/api/auth/oidc/logged-out').status_code,400)
+
+    def start_logout(self):
+        with patch('app.api.oidc.provider', AsyncMock(return_value=(self.remote, self.metadata))):
+            result = self.client.post('/api/auth/logout')
+        return parse_qs(urlsplit(result.json()['logout_url']).query)['state'][0]
+
+    def test_logout_redirects_to_fixed_portal_once_and_revokes_local_session(self):
+        token, _, _ = self.repo.login(self.settings.oidc_issuer_uri, self.claims(), 300)
+        self.client.cookies.set('academic_session', token)
+        state = self.start_logout()
+        self.assertFalse(self.repo.valid_session(digest(token), self.settings.oidc_issuer_uri))
+        result = self.client.get('/api/auth/oidc/logged-out', params={'state':state, 'returnTo':'https://evil.example'}, follow_redirects=False)
+        self.assertEqual(result.status_code, 303)
+        self.assertEqual(result.headers['location'], 'https://portal.example/signin?reauth=1')
+        replay = self.client.get('/api/auth/oidc/logged-out', params={'state':state}, follow_redirects=False)
+        self.assertEqual(replay.status_code, 400)
+        self.assertNotIn('/translate', replay.text)
+
+    def test_logout_browser_binding_expiry_and_concurrent_tabs(self):
+        a, b = self.start_logout(), self.start_logout()
+        stranger = TestClient(app, base_url='https://translate.example')
+        self.assertEqual(stranger.get('/api/auth/oidc/logged-out', params={'state':a}).status_code, 400)
+        for state in (b,a):
+            response = self.client.get('/api/auth/oidc/logged-out', params={'state':state}, follow_redirects=False)
+            self.assertEqual(response.status_code, 303)
+        expired = self.start_logout()
+        with patch('app.services.oidc_repository.time.time', return_value=time.time()+301):
+            self.assertEqual(self.client.get('/api/auth/oidc/logged-out', params={'state':expired}).status_code, 400)
+        self.repo.transaction('login-state', 'browser', 'nonce', 'verifier', '/history')
+        self.assertIsNone(self.repo.consume_logout('login-state','browser'))
+
+    def test_failed_logout_and_retry_do_not_claim_global_success(self):
+        token, _, _ = self.repo.login(self.settings.oidc_issuer_uri,self.claims(),300)
+        self.client.cookies.set('academic_session', token)
+        with patch('app.api.oidc.provider', AsyncMock(side_effect=OSError('offline'))):
+            response = self.client.post('/api/auth/logout')
+        self.assertEqual(response.json()['logout_url'], '/api/auth/oidc/logged-out')
+        self.assertFalse(self.repo.valid_session(digest(token),self.settings.oidc_issuer_uri))
+        page = self.client.get(response.json()['logout_url'])
+        self.assertEqual(page.status_code,400)
+        self.assertIn('role="alert"',page.text)
+        self.assertNotIn('统一登录已结束',page.text)
+        self.assertEqual(self.client.post('/api/auth/oidc/logout/retry',headers={'origin':'https://evil.example'}).status_code,403)
+        with patch('app.api.oidc.provider', AsyncMock(return_value=(self.remote,self.metadata))):
+            retry = self.client.post('/api/auth/oidc/logout/retry',follow_redirects=False)
+        self.assertEqual(retry.status_code,303)
+        self.assertTrue(retry.headers['location'].startswith('https://id.example/logout?'))
+        self.assertIn('academic_logout_', retry.headers['set-cookie'])
+        cancelled = self.start_logout()
+        self.assertEqual(self.client.get('/api/auth/oidc/logged-out',params={'state':cancelled,'error':'access_denied'}).status_code,400)
+
+    def test_logout_audit_correlates_phases_without_secrets(self):
+        with self.assertLogs('app.api.oidc', level='INFO') as captured:
+            state = self.start_logout()
+            result = self.client.get('/api/auth/oidc/logged-out',params={'state':state},follow_redirects=False)
+        self.assertEqual(result.status_code,303)
+        lines = '\n'.join(captured.output)
+        self.assertIn('phase=logout.local_revoked outcome=success',lines)
+        self.assertIn('phase=logout.provider outcome=started',lines)
+        self.assertIn('phase=logout.callback outcome=success',lines)
+        self.assertNotIn(state,lines)
+        self.assertNotIn('test-secret',lines)
+        import re
+        self.assertEqual(len(set(re.findall(r'operation_id=([a-f0-9]+)',lines))),1)
+        with patch('app.api.oidc.logger.info',side_effect=OSError('disk full')):
+            state = self.start_logout()
+            self.assertEqual(self.client.get('/api/auth/oidc/logged-out',params={'state':state},follow_redirects=False).status_code,303)
+
+    def test_portal_destination_validation(self):
+        for target in ('https://evil.example/signin?reauth=1','http://portal.example/signin?reauth=1',
+                       'https://portal.example/signin?reauth=1&returnTo=//evil',
+                       'https://portal.example/signin?reauth=1#fragment',
+                       'https://user@portal.example/signin?reauth=1'):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                Settings(portal_allowed_origin='https://portal.example',portal_login_url=target)
+
+    def test_version_two_database_is_upgraded_without_touching_accounts(self):
+        from app.services.database import oidc_logout_transactions
+        with self.db.begin() as db:
+            db.execute(users.insert().values(id='old',username='old',display_name='Old',password='old'))
+            db.execute(versions.delete().where(versions.c.version==3))
+        oidc_logout_transactions.drop(self.db)
+        upgrade(self.db, metadata)
+        upgrade(self.db, metadata)
+        with self.db.connect() as db:
+            self.assertEqual(db.execute(select(users.c.id)).scalars().all(), ['old'])
+            self.assertEqual(db.execute(select(versions.c.version)).scalars().all(), [1,2,3])
 
 class SignedTokenTests(unittest.IsolatedAsyncioTestCase):
     async def test_id_token_rejects_bad_nonce_audience_issuer_expiry_and_signature(self):

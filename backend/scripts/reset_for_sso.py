@@ -16,7 +16,7 @@ from app.services.database import engine, metadata
 from app.services.task_repository import WorkspaceLease, atomic_json
 from app.services.object_storage import ObjectFiles
 
-TABLES = ('oidc_replays','oidc_transactions','oidc_sessions','oidc_identities',
+TABLES = ('oidc_logout_transactions','oidc_replays','oidc_transactions','oidc_sessions','oidc_identities',
           'sessions','login_attempts','personal_terms','personal_model_configs',
           'user_files','document_owners','users')
 

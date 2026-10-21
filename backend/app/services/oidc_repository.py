@@ -5,7 +5,7 @@ import time
 from sqlalchemy import select, delete
 from sqlalchemy.exc import IntegrityError
 from app.services.database import (users, sessions, oidc_identities as identities,
-    oidc_sessions as links, oidc_transactions as transactions, oidc_replays as replays)
+    oidc_logout_transactions as logout_transactions, oidc_sessions as links, oidc_transactions as transactions, oidc_replays as replays)
 
 
 def digest(value):
@@ -30,6 +30,23 @@ class OIDCRepository:
             if not row:
                 return None
             if db.execute(delete(transactions).where(condition)).rowcount != 1:
+                return None
+            return dict(row)
+
+    def logout_transaction(self, state, browser, operation_id):
+        now = int(time.time())
+        with self.engine().begin() as db:
+            db.execute(delete(logout_transactions).where(logout_transactions.c.expires <= now))
+            db.execute(logout_transactions.insert().values(state=digest(state), browser=digest(browser),
+                operation_id=operation_id, expires=now+300))
+
+    def consume_logout(self, state, browser):
+        with self.engine().begin() as db:
+            condition = ((logout_transactions.c.state == digest(state)) &
+                (logout_transactions.c.browser == digest(browser)) &
+                (logout_transactions.c.expires > int(time.time())))
+            row = db.execute(select(logout_transactions).where(condition)).mappings().first()
+            if not row or db.execute(delete(logout_transactions).where(condition)).rowcount != 1:
                 return None
             return dict(row)
 

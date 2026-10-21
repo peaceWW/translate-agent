@@ -50,6 +50,9 @@ oidc_transactions = Table('oidc_transactions', metadata,
     Column('return_to', String(512), nullable=False), Column('expires', Integer, nullable=False))
 oidc_replays = Table('oidc_replays', metadata,
     Column('jti', String(64), primary_key=True), Column('expires', Integer, nullable=False))
+oidc_logout_transactions = Table('oidc_logout_transactions', metadata,
+    Column('state', String(64), primary_key=True), Column('browser', String(64), nullable=False),
+    Column('operation_id', String(24), nullable=False), Column('expires', Integer, nullable=False))
 _initialization_lock = RLock()
 
 

@@ -5,7 +5,7 @@ import logging
 import secrets
 import time
 from urllib.parse import urlencode
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, HTMLResponse
 from app.core.config import get_settings
 from app.services import accounts
@@ -16,10 +16,10 @@ router = APIRouter(prefix='/api/auth', tags=['single sign-on'])
 logger = logging.getLogger(__name__)
 
 
-def audit(operation, outcome, started, error='none'):
+def audit(operation, outcome, started, error='none', phase='authentication'):
     try:
-        logger.info('event=identity schema_version=1 component=oidc operation_id=%s outcome=%s error_code=%s duration_ms=%d',
-            operation, outcome, error, int((time.monotonic()-started)*1000))
+        logger.info('event=identity schema_version=1 component=oidc operation_id=%s phase=%s outcome=%s error_code=%s duration_ms=%d',
+            operation, phase, outcome, error, int((time.monotonic()-started)*1000))
     except Exception:
         pass  # Diagnostic sink failure cannot alter authentication results.
 
@@ -141,10 +141,69 @@ async def backchannel(request: Request):
         raise HTTPException(400, '无效的注销通知') from None
 
 
+def logout_cookie(state):
+    return 'academic_logout_'+digest(state)[:16]
+
+
+async def begin_logout(request, response, settings):
+    from app.core.config import portal_login_url
+    started, operation = time.monotonic(), secrets.token_hex(12)
+    repo = OIDCRepository(accounts.engine)
+    repo.remove(digest(request.cookies.get('academic_session', '')))
+    response.delete_cookie('academic_session', path='/')
+    audit(operation, 'success', started, phase='logout.local_revoked')
+    try:
+        portal_login_url(settings)
+        _, metadata = await provider(settings)
+        state, browser = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        repo.logout_transaction(state, browser, operation)
+        response.set_cookie(logout_cookie(state), browser, max_age=300, httponly=True,
+            secure=True, samesite='lax', path='/api/auth/oidc/logged-out')
+        url = metadata['end_session_endpoint']+'?'+urlencode({
+            'client_id':settings.oidc_client_id, 'state':state,
+            'post_logout_redirect_uri':configured(settings)+'/api/auth/oidc/logged-out'})
+        audit(operation, 'started', started, phase='logout.provider')
+        return {'ok':True, 'logout_url':url}
+    except Exception:
+        audit(operation, 'failure', started, 'provider_or_logout_unavailable', phase='logout.provider')
+        return {'ok':True, 'logout_url':'/api/auth/oidc/logged-out'}
+
+
+@router.post('/oidc/logout/retry')
+async def retry_logout(request: Request, response: Response):
+    s = active()
+    result = await begin_logout(request, response, s)
+    response.status_code = 303
+    response.headers['location'] = result['logout_url']
+    return response
+
+
 @router.get('/oidc/logged-out')
-def logged_out(global_logout_failed: bool = False):
-    # Deliberately outside the React auto-login flow.
-    message = '本系统已退出，但统一退出未完成。请关闭页面并联系管理员。' if global_logout_failed else '统一登录已结束。'
-    return HTMLResponse('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>已退出登录</title>'
-        '<body><main><h1>已退出登录</h1><p>'+message+'</p>'
-        '<a href="/translate">重新进入学术论文翻译</a></main></body></html>')
+def logged_out(request: Request):
+    from app.core.config import portal_login_url
+    started, operation = time.monotonic(), secrets.token_hex(12)
+    state = request.query_params.get('state', '')
+    response = None
+    try:
+        s = active()
+        target = portal_login_url(s)
+        if not 20 <= len(state) <= 128:
+            raise ValueError('Missing state')
+        txn = OIDCRepository(accounts.engine).consume_logout(state, request.cookies.get(logout_cookie(state), ''))
+        if not txn:
+            raise ValueError('Invalid logout transaction')
+        operation = txn['operation_id']
+        if request.query_params.get('error'):
+            raise ValueError('Provider rejected logout')
+        response = RedirectResponse(target, status_code=303)
+        audit(operation, 'success', started, phase='logout.callback')
+    except Exception:
+        audit(operation, 'failure', started, 'logout_callback_rejected', phase='logout.callback')
+        from app.services.logout_page import logout_page
+        response = HTMLResponse(logout_page(get_settings()), status_code=400)
+    if 20 <= len(state) <= 128:
+        response.delete_cookie(logout_cookie(state), path='/api/auth/oidc/logged-out',
+            secure=True, httponly=True, samesite='lax')
+    response.headers['Cache-Control'] = 'no-store, private'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
