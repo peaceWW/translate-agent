@@ -57,7 +57,7 @@ class PersistenceTests(unittest.TestCase):
                 upgrade(engine, metadata)
                 upgrade(engine, metadata)
                 with engine.connect() as db:
-                    self.assertEqual(list(db.execute(select(versions.c.version)).scalars()), [1])
+                    self.assertEqual(list(db.execute(select(versions.c.version)).scalars()), [1, 2])
                     self.assertEqual(db.execute(select(users.c.id)).scalar(), 'existing')
             finally:
                 engine.dispose()

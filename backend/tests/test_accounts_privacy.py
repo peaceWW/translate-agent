@@ -17,6 +17,9 @@ from app.services.translation_validation import validate_result
 
 class PrivacyTests(unittest.TestCase):
     def setUp(self):
+        self.mode = patch('app.core.config.get_settings', return_value=Settings(auth_mode='local'))
+        self.mode.start()
+        self.addCleanup(self.mode.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.db = create_engine('sqlite:///'+str(Path(self.tmp.name)/'auth.db'))
         accounts.metadata.create_all(self.db)

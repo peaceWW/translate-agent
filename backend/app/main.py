@@ -57,7 +57,7 @@ from app.api.accounts import router as auth_router, glossary
 
 @app.middleware('http')
 async def privacy_headers(request: Request, call_next):
-    if request.url.path.startswith('/api/') and request.method not in {'GET','HEAD','OPTIONS'}:
+    if request.url.path.startswith('/api/') and request.method not in {'GET','HEAD','OPTIONS'} and request.url.path != '/api/auth/oidc/backchannel-logout':
         origin = request.headers.get('origin')
         if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and urlsplit(origin).netloc != request.headers.get('host')):
             return JSONResponse({'detail':'不允许跨站请求'}, status_code=403)
@@ -66,6 +66,8 @@ async def privacy_headers(request: Request, call_next):
         response.headers['Cache-Control'] = 'no-store, private'
     return response
 
+from app.api.oidc import router as oidc_router
+app.include_router(oidc_router)
 app.include_router(auth_router)
 app.include_router(glossary)
 

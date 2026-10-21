@@ -34,6 +34,9 @@ def session_response(response, user, secure):
 
 @router.post('/register')
 def register(body: Credentials, response: Response, request: Request):
+    from app.core.config import get_settings
+    if get_settings().auth_mode != 'local':
+        raise HTTPException(403, '请使用统一身份登录，本地账号通道已关闭')
     name = body.username.strip().lower()
     if not re.fullmatch(r'[a-z0-9_.-]{3,64}', name):
         raise HTTPException(400, '用户名需为 3–64 位英文、数字或 _.-')
@@ -47,6 +50,9 @@ def register(body: Credentials, response: Response, request: Request):
 
 @router.post('/login')
 def login(body: Credentials, response: Response, request: Request):
+    from app.core.config import get_settings
+    if get_settings().auth_mode != 'local':
+        raise HTTPException(403, '请使用统一身份登录，本地账号通道已关闭')
     name = body.username.strip().lower()
     key = hashlib.sha256(((request.client.host if request.client else '')+':'+name).encode()).hexdigest()
     now = int(time.time())
@@ -72,10 +78,25 @@ def profile(body: Profile, user=Depends(current_user)):
     return {**user, 'display_name': body.display_name.strip()}
 
 @router.post('/logout')
-def logout(request: Request, response: Response):
+async def logout(request: Request, response: Response):
     digest = hashlib.sha256(request.cookies.get('academic_session','').encode()).hexdigest()
     AccountRepository(engine).delete_session(digest)
     response.delete_cookie('academic_session', path='/')
+    from app.core.config import get_settings
+    settings = get_settings()
+    if settings.auth_mode == 'sso':
+        from app.services.oidc_repository import OIDCRepository
+        from app.services.oidc_client import provider, configured
+        from urllib.parse import urlencode
+        OIDCRepository(engine).remove(digest)
+        try:
+            _, metadata = await provider(settings)
+            return {'ok':True, 'logout_url':metadata['end_session_endpoint']+'?'+urlencode({
+                'client_id':settings.oidc_client_id,
+                'post_logout_redirect_uri':configured(settings)+'/api/auth/oidc/logged-out'})}
+        except Exception:
+            # Local revocation already succeeded, but do not claim global logout.
+            return {'ok':True, 'logout_url':'/api/auth/oidc/logged-out?global_logout_failed=1'}
     return {'ok': True}
 
 @glossary.get('')

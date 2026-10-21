@@ -34,6 +34,22 @@ files = Table('user_files', metadata,
     Column('created_at', String(40), nullable=False),
     UniqueConstraint('doc_id', 'kind', name='uq_user_files_doc_kind'))
 
+
+# Identity mapping preserves the existing local primary key/ownership boundary.
+oidc_identities = Table('oidc_identities', metadata,
+    Column('identity_key', String(64), primary_key=True),
+    Column('issuer', String(512), nullable=False), Column('subject', String(255), nullable=False),
+    Column('user_id', String(32), nullable=False, unique=True))
+oidc_sessions = Table('oidc_sessions', metadata,
+    Column('token', String(64), primary_key=True), Column('issuer', String(512), nullable=False),
+    Column('subject', String(255), nullable=False), Column('sid', String(255), nullable=False),
+    Column('expires', Integer, nullable=False))
+oidc_transactions = Table('oidc_transactions', metadata,
+    Column('state', String(64), primary_key=True), Column('browser', String(64), nullable=False),
+    Column('nonce', String(64), nullable=False), Column('verifier', String(128), nullable=False),
+    Column('return_to', String(512), nullable=False), Column('expires', Integer, nullable=False))
+oidc_replays = Table('oidc_replays', metadata,
+    Column('jti', String(64), primary_key=True), Column('expires', Integer, nullable=False))
 _initialization_lock = RLock()
 
 

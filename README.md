@@ -476,3 +476,26 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 ### CHG-001 单体架构优化（本地已验收，未部署）
 
 生命周期、页面准备、按序翻译流程与发布拆分到 `backend/app/application/`，排版规划提取到 `services/compose_strategies.py`。新增有序快照、取消收尾、惰性构造与应用关闭管理，保留当前 HTTP 接口、JSON 格式和单 worker 约束。`SNAPSHOT_MAX_PENDING` 默认 32。前端核心 DTO/状态通过 `scripts/generate_contracts.py` 生成，使用后端解释器运行，`--check` 检查漂移。完整验证和已知取舍见 [CHG-001](docs/changes/CHG-001/testing.md)。
+
+## Keycloak 统一登录（CHG-20261021-017）
+
+生产默认 AUTH_MODE=sso；未配置统一认证时拒绝登录，不自动退回本地密码。
+参考 oidc.env.example 配置同 Realm 的独立 academic-translate Client：
+授权码+PKCE S256，回调 APP_PUBLIC_URL/api/auth/oidc/callback，
+退出回跳 APP_PUBLIC_URL/api/auth/oidc/logged-out，后台注销 /api/auth/oidc/backchannel-logout。
+生产使用HTTPS9010→回环9011；Nginx模板见 deploy/academic-translate-nginx.conf。
+只信任回环代理，使用公司CA，不关闭TLS验证。回调URI精确匹配，禁用Implicit和Direct Access Grants。
+每个Keycloak身份按issuer+sub创建独立本地资产ID，数据库不再管理其登录密码。
+本地会话最长300秒并受ID Token到期限制；过期通过已有Keycloak会话自动重建。
+后台注销及时失效，禁用账号的未通知会话最迟300秒失效。
+统一退出可能要求Keycloak确认，并影响同Realm其他系统。
+开发模式须显式 AUTH_MODE=local，禁止将其部署到生产；测试账户隐私用例明确隔离此模式。
+
+用户已授权清空旧账号及全部旧资产：清理不在启动/迁移中自动执行。
+先停止翻译服务，核对独立数据库和DATA_DIR，在backend运行：
+python -m scripts.reset_for_sso --expect-database <database-name> --backup <private-backup-outside-data-dir>
+检查只读统计后加 --apply 执行；工具保存私密数据库、文件和OSS备份，再移除原资产和账号。
+要求数据目录独占锁、无运行任务、无软链接、无外部系统表；不处理版本化OSS bucket。
+备份含敏感资产，应按企业备份保留策略受控保存，禁止提交Git。
+schema v2回滚须使用可识别v2的构建或停机恢复已核对的数据库备份，不能直接用v1程序读v2。
+前端build/lint和后端unittest须使用隔离数据；真实双系统浏览器SSO仍需单独验收。

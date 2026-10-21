@@ -7,7 +7,7 @@ mkdir -p ci-output
 exec > >(tee -a "ci-output/${1:-unknown}.log") 2>&1
 trap 'printf "[ERROR] line=%s stage=%s exit=%s\n" "$LINENO" "${1:-unknown}" "$?" >&2' ERR
 PYTHON_BIN=${PYTHON_BIN:-python3.13}
-APP_PORT=${APP_PORT:-9010}
+APP_PORT=${APP_PORT:-9011}
 TARGET_HOST=${TARGET_HOST:-sh-AI-WS121}
 APP_HOME="${HOME}/academic-translate"
 SERVICE=academic-translate
@@ -58,7 +58,7 @@ build() {
     # Temporary test data stays out of the deployable artifact.
     export DATA_DIR="$ROOT/ci-output/test-data"
     export BACKEND_LOG="$ROOT/ci-output/backend-test.log"
-    export STORAGE_BACKEND=local UPLOAD_TRANSLATED_TO_OSS=false
+    export STORAGE_BACKEND=local UPLOAD_TRANSLATED_TO_OSS=false AUTH_MODE=local
     export DATABASE_URL="sqlite:///$DATA_DIR/accounts.sqlite3"
     mkdir -p "$DATA_DIR"
     (cd backend && ../.ci-venv/bin/python -m scripts.migrate_database)
@@ -118,7 +118,7 @@ Environment="CJK_SANS_BOLD=$sans_bold"
 Environment="CJK_SERIF_REGULAR=$serif"
 Environment="CJK_SERIF_BOLD=$serif_bold"
 Environment=PYTHONUNBUFFERED=1
-ExecStart=$APP_HOME/current/.venv/bin/python -m uvicorn app.web:app --host 0.0.0.0 --port $APP_PORT --workers 1
+ExecStart=$APP_HOME/current/.venv/bin/python -m uvicorn app.web:app --host 127.0.0.1 --port $APP_PORT --workers 1 --no-access-log
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=300
@@ -174,7 +174,7 @@ EOF
     done
     [[ "$healthy" == true ]]
     trap - ERR INT TERM
-    log "部署完成：http://$TARGET_HOST:$APP_PORT；日志：$APP_HOME/shared/logs/backend.log"
+    log "部署完成：HTTPS9010；后端回环端口$APP_PORT；日志：$APP_HOME/shared/logs/backend.log"
 }
 case "${1:-}" in
     check) check ;;

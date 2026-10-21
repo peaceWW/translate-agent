@@ -1,23 +1,92 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { request } from './api'
+
 type User = { id: string; username: string; display_name: string }
-const Context = createContext<{user:User;logout:()=>void}>({user:{id:'',username:'',display_name:''},logout:()=>{}})
+type AuthConfig = { mode: 'sso' | 'local'; login_url: string }
+const Context = createContext<{ user: User; logout: () => void }>({ user: { id: '', username: '', display_name: '' }, logout: () => {} })
 export const useAccount = () => useContext(Context)
-export default function Auth({children}:{children:ReactNode}) {
- const [user,setUser]=useState<User|null>(null), [loading,setLoading]=useState(true)
- const [register,setRegister]=useState(false), [username,setUsername]=useState(''), [password,setPassword]=useState(''), [name,setName]=useState(''), [error,setError]=useState(''),[busy,setBusy]=useState(false)
- useEffect(()=>{void request<User>('/api/auth/me').then(setUser).catch(()=>{}).finally(()=>setLoading(false));const expired=()=>setUser(null);window.addEventListener('session-expired',expired);return()=>window.removeEventListener('session-expired',expired)},[])
- async function submit(e:React.FormEvent){e.preventDefault();setBusy(true);setError('');try{setUser(await request<User>('/api/auth/'+(register?'register':'login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,display_name:name})}));setPassword('')}catch(e){setError(String(e))}finally{setBusy(false)}}
- if(loading)return <div className="page">正在加载账户…</div>
- if(!user)return <main className="auth-page"><div className="auth-layout">
-  <section className="auth-intro"><div className="brand-mark">AT</div><p className="eyebrow">ACADEMIC TRANSLATE</p><h1>让专业知识<br/>跨越语言边界</h1><p>专业学术论文翻译智能体</p><div className="auth-features"><p>个人文档空间，专注自己的翻译任务</p><p>按需选择页码，保留原文排版</p><p>维护专属术语，让专业表达保持一致</p></div></section>
-  <section className="auth-card"><h2>{register?'创建账户':'欢迎登录'}</h2><p className="muted">{register?'开启你的个人文档与术语空间':'登录后继续处理你的翻译任务'}</p><form className="auth-form" onSubmit={submit}>
-   <label htmlFor="auth-username">用户名<input id="auth-username" required minLength={3} maxLength={64} autoComplete="username" placeholder="请输入用户名（至少 3 位）" value={username} disabled={busy} onChange={e=>setUsername(e.target.value)}/></label>
-   {register&&<label htmlFor="auth-name">姓名 / 昵称<span className="muted small">选填，用于页面显示</span><input id="auth-name" maxLength={80} autoComplete="nickname" placeholder="请输入姓名或昵称" value={name} disabled={busy} onChange={e=>setName(e.target.value)}/></label>}
-   <label htmlFor="auth-password">密码<input id="auth-password" type="password" required minLength={10} maxLength={128} autoComplete={register?'new-password':'current-password'} placeholder={register?'设置密码（至少 10 位）':'请输入密码'} value={password} disabled={busy} onChange={e=>setPassword(e.target.value)}/></label>
-   {error&&<p role="alert" className="error notice">{error}</p>}
-   <button className="btn primary auth-submit" disabled={busy}>{busy?'处理中…':register?'注册并登录':'登录'}</button>
-   <p className="auth-switch">{register?'已有账户？':'还没有账户？'}<button type="button" className="text-button" disabled={busy} onClick={()=>{setRegister(!register);setError('');setPassword('')}}>{register?'立即登录':'创建账户'}</button></p>
-  </form></section></div><footer className="auth-footer">AcademicTranslate · 个人文档与术语空间</footer></main>
- return <Context.Provider value={{user,logout:()=>{void request('/api/auth/logout',{method:'POST'}).then(()=>{setUser(null);window.location.assign('/')}).catch(e=>window.alert(String(e)))}}}>{children}</Context.Provider>
+
+export default function Auth({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null)
+  const [config, setConfig] = useState<AuthConfig | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  function enter() {
+    const target = location.pathname + location.search + location.hash
+    location.assign('/api/auth/oidc/login?returnTo=' + encodeURIComponent(target))
+  }
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const c = await request<AuthConfig>('/api/auth/config')
+      setConfig(c)
+      const response = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' })
+      if (response.ok) {
+        setUser(await response.json() as User)
+      } else if (response.status === 401) {
+        setUser(null)
+        if (c.mode === 'sso') {
+          if (new URLSearchParams(location.search).has('auth_error')) {
+            setError('统一登录未完成，请重试或联系管理员。')
+          } else {
+            enter()
+          }
+        }
+      } else {
+        throw new Error('账户服务暂时不可用，请稍后重试。')
+      }
+    } catch {
+      setError('无法连接账户服务，请检查网络后重试。')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+  useEffect(() => {
+    void load()
+    const expired = () => { setUser(null); void load() }
+    window.addEventListener('session-expired', expired)
+    return () => window.removeEventListener('session-expired', expired)
+  }, [load])
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      setUser(await request<User>('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) }))
+      setPassword('')
+    } catch {
+      setError('登录失败，请检查账号或联系管理员。')
+    } finally { setBusy(false) }
+  }
+  async function logout() {
+    setBusy(true)
+    try {
+      const result = await request<{ logout_url?: string }>('/api/auth/logout', { method: 'POST' })
+      setUser(null)
+      location.assign(result.logout_url || '/api/auth/oidc/logged-out')
+    } catch {
+      setError('退出失败，请重试。')
+    } finally { setBusy(false) }
+  }
+  if (loading) return <main className="page" role="status">正在验证登录状态…</main>
+  if (!user) return <main className="auth-page"><section className="auth-card">
+    <div className="brand-mark" aria-hidden="true">AT</div><h1>学术论文翻译</h1>
+    {error && <p className="error notice" role="alert">{error}</p>}
+    {config?.mode === 'local' ? <form className="auth-form" onSubmit={submit}>
+      <p>本地开发登录</p>
+      <label htmlFor="auth-username">用户名<input id="auth-username" autoComplete="username" required value={username} onChange={e => setUsername(e.target.value)} /></label>
+      <label htmlFor="auth-password">密码<input id="auth-password" type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} /></label>
+      <button className="btn primary" disabled={busy}>登录</button>
+    </form> : <>
+      <p>通过企业统一身份进入个人翻译空间。</p>
+      <button className="btn primary" onClick={config ? enter : () => { void load() }} disabled={busy}>重新登录</button>
+    </>}
+  </section></main>
+  return <Context.Provider value={{ user, logout: () => { void logout() } }}>
+    {error && <div role="alert" className="error notice">{error}</div>}{children}
+  </Context.Provider>
 }

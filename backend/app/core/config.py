@@ -8,6 +8,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    # Production defaults to SSO and fails closed until OIDC is configured.
+    auth_mode: str = Field(default="sso", pattern="^(sso|local)$")
+    oidc_issuer_uri: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    app_public_url: str = ""
+    oidc_session_seconds: int = Field(default=300, ge=30, le=300)
     database_url: str = ""
     storage_backend: str = Field(default="local", pattern="^(local|s3)$")
     upload_translated_to_oss: bool = False

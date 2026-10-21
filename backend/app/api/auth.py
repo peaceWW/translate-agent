@@ -8,6 +8,12 @@ def current_user(request: Request):
     if hasattr(request.state, 'user'):
         return request.state.user
     digest = hashlib.sha256(request.cookies.get('academic_session', '').encode()).hexdigest()
+    from app.core.config import get_settings
+    settings = get_settings()
+    if settings.auth_mode == 'sso':
+        from app.services.oidc_repository import OIDCRepository
+        if not OIDCRepository(accounts.engine).valid_session(digest, settings.oidc_issuer_uri):
+            raise HTTPException(401, '请先通过统一身份登录')
     row = accounts.repository().session_user(digest)
     if not row:
         raise HTTPException(401, '请先登录')
