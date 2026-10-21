@@ -81,7 +81,10 @@ def reset(db_engine, settings, backup, expected_database, apply=False):
             raise ValueError('OSS backup checksum mismatch')
         output=backup/('object-'+hashlib.sha256(row['object_key'].encode()).hexdigest()+'.pdf')
         output.write_bytes(body);output.chmod(0o600)
-    manifest = {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in backup.iterdir() if p.is_file()}
+    def file_hash(path):
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+    manifest = {p.name:file_hash(p) for p in backup.iterdir() if p.is_file()}
     (backup/'sha256.json').write_text(json.dumps(manifest),encoding='utf8')
     for doc_id in sorted({row['doc_id'] for row in object_rows}):
         storage.delete_objects(doc_id)
