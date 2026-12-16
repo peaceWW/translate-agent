@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from app.models.schemas import LLMConfig, LayoutBlock, BBox, BlockType, TranslatedBlock
 from app.services.llm import LLMService
+from app.core.config import Settings
 from app.agents.translator import TranslationAgent, ACADEMIC_POLICY
 from app.services.qa import QAService
 
@@ -14,6 +15,7 @@ class TranslationReliabilityTests(unittest.TestCase):
 
     def test_fixed_sampling_and_snapshot(self):
         service = LLMService()
+        service.settings = Settings(_env_file=None)
         create = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop', message=SimpleNamespace(content='译文'))]))
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         with patch.object(service, '_client', return_value=client):

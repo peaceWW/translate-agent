@@ -62,18 +62,25 @@ class LLMService:
         self._probe_lock = asyncio.Lock()
 
     def deepseek_config(self) -> LLMConfig:
+        # Server-owned preset: endpoint/model/key come from Settings so each
+        # environment (dev .env vs deployment env) pins one endpoint for every
+        # account and role; user-supplied values are still discarded by
+        # normalize_config. Code defaults keep the official DeepSeek endpoint.
+        base_url = self.settings.llm_base_url
+        model = self.settings.llm_model
+        api_key = self.settings.llm_api_key or self.settings.deepseek_api_key
         return LLMConfig(
             provider="deepseek",
-            model="deepseek-flash",
-            base_url="https://api.deepseek.com/v1",
+            model=model,
+            base_url=base_url,
             max_tokens=16384,
-            api_key=self.settings.deepseek_api_key,
-            translation_model="deepseek-flash",
-            translation_base_url="https://api.deepseek.com/v1",
-            translation_api_key=self.settings.deepseek_api_key,
-            vision_model="deepseek-flash",
-            vision_base_url="https://api.deepseek.com/v1",
-            vision_api_key=self.settings.deepseek_api_key,
+            api_key=api_key,
+            translation_model=model,
+            translation_base_url=base_url,
+            translation_api_key=api_key,
+            vision_model=model,
+            vision_base_url=base_url,
+            vision_api_key=api_key,
         )
 
     def normalize_config(self, config: LLMConfig) -> LLMConfig:

@@ -110,7 +110,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_all_accounts_reset_including_missing_corrupt_and_custom_configs(self):
         import json
-        defaults = Settings(deepseek_api_key='test-fixed-key')
+        defaults = Settings(_env_file=None, deepseek_api_key='test-fixed-key')
         with self.db.connect() as db:
             user_ids = list(db.execute(select(accounts.users.c.id)).scalars())
         with self.db.begin() as db:
@@ -137,7 +137,7 @@ class PrivacyTests(unittest.TestCase):
                 self.assertEqual(client.get('/api/llm/config').json()['model'], 'deepseek-flash')
 
     def test_new_account_and_preset_restore_use_deepseek_for_all_roles(self):
-        defaults = Settings(deepseek_api_key='test-deepseek-fixed')
+        defaults = Settings(_env_file=None, deepseek_api_key='test-deepseek-fixed')
         with patch('app.services.llm.get_settings', return_value=defaults), \
              patch('app.api.llm.service.settings', defaults):
             response = self.a.get('/api/llm/config')
