@@ -9,9 +9,43 @@ trap 'printf "[ERROR] line=%s stage=%s exit=%s\n" "$LINENO" "${1:-unknown}" "$?"
 PYTHON_BIN=${PYTHON_BIN:-python3.13}
 APP_PORT=${APP_PORT:-9011}
 TARGET_HOST=${TARGET_HOST:-sh-AI-WS121}
-APP_HOME="${HOME}/academic-translate"
+APP_HOME="${APP_HOME:-${HOME}/academic-translate}"
 SERVICE=academic-translate
 log() { printf '[%s] %s\n' "$(date -Is)" "$*"; }
+on_target_host() {
+    [[ "$(hostname -s)" == "$TARGET_HOST" ]] && return 0
+    hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$TARGET_HOST"
+}
+align_preinstalled_home() {
+    # The installed unit may keep a fixed path. sudoers only allows restart/stop,
+    # so a new APP_HOME is linked from that path instead of rewriting the unit.
+    [[ ${SYSTEMD_PREINSTALLED:-false} == true ]] || return 0
+    local work unit_home
+    work=$(systemctl show "$SERVICE" -p WorkingDirectory --value 2>/dev/null || true)
+    [[ -n "$work" ]] || return 0
+    unit_home=${work%/current/backend}
+    [[ "$unit_home" == "$APP_HOME" ]] && return 0
+    [[ "$unit_home" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { log "预安装服务路径无法识别：$work"; exit 1; }
+    if [[ -e "$APP_HOME" && ! -d "$APP_HOME" ]]; then
+        log "部署目录已存在且不是目录：$APP_HOME"
+        exit 1
+    fi
+    if [[ -d "$unit_home" && ! -L "$unit_home" ]]; then
+        if [[ ! -d "$APP_HOME" ]]; then
+            mkdir -p "$(dirname "$APP_HOME")"
+            mv "$unit_home" "$APP_HOME"
+        elif [[ -z "$(ls -A "$APP_HOME")" ]]; then
+            cp -a "$unit_home"/. "$APP_HOME"/
+            rm -rf "$unit_home"
+        else
+            log "预安装目录 $unit_home 与 $APP_HOME 都已有内容，停止部署"
+            exit 1
+        fi
+    fi
+    mkdir -p "$APP_HOME"
+    ln -sfn "$APP_HOME" "$unit_home"
+    log "预安装服务路径 $unit_home 已指向 $APP_HOME"
+}
 install_dependencies() {
     if command -v uv >/dev/null 2>&1; then
         uv pip install --python "$1" -r "${2:-backend/requirements.txt}"
@@ -34,11 +68,15 @@ check() {
     [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { log '需要 Linux x86_64 Jenkins 节点'; exit 1; }
     [[ "$APP_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( APP_PORT >= 1024 && APP_PORT <= 65535 )) || { log "APP_PORT 必须在 1024–65535 之间"; exit 1; }
     [[ "$APP_HOME" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { log '部署路径不得含空格或特殊字符'; exit 1; }
-    for cmd in "$PYTHON_BIN" node npm git tar curl flock; do command -v "$cmd" >/dev/null; done
+    if [[ ${RELEASE_ONLY:-false} == true ]]; then
+        for cmd in "$PYTHON_BIN" tar curl flock; do command -v "$cmd" >/dev/null; done
+    else
+        for cmd in "$PYTHON_BIN" node npm git tar curl flock; do command -v "$cmd" >/dev/null; done
+        node -e 'let [a,b]=process.versions.node.split(".").map(Number); if(!((a===20&&b>=19)||(a===22&&b>=12)||a>22))process.exit(1)'
+    fi
     "$PYTHON_BIN" -c 'import sys,venv; assert sys.version_info[:2] == (3,13), "需要 Python 3.13"'
-    node -e 'let [a,b]=process.versions.node.split(".").map(Number); if(!((a===20&&b>=19)||(a===22&&b>=12)||a>22))process.exit(1)'
     if [[ ${DEPLOY:-true} == true ]]; then
-        [[ $(hostname -s) == "$TARGET_HOST" ]] || { log "当前节点不是目标工作站 $TARGET_HOST"; exit 1; }
+        on_target_host || { log "当前节点不是目标 $TARGET_HOST"; exit 1; }
         command -v systemctl >/dev/null
         if [[ ${SYSTEMD_PREINSTALLED:-false} == true ]]; then
             systemctl cat "$SERVICE" >/dev/null
@@ -71,8 +109,37 @@ build() {
     (cd ci-output && sha256sum academic-translate.tar.gz > academic-translate.sha256)
     log '构建、测试、打包完成'
 }
+remote_deploy() {
+    [[ -n "${DEPLOY_SSH_PASSWORD:-}" ]] || { log '缺少远程部署口令'; exit 1; }
+    [[ "$DEPLOY_SSH" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$ ]] || { log 'DEPLOY_SSH 无效'; exit 1; }
+    [[ "$TARGET_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { log 'TARGET_HOST 无效'; exit 1; }
+    [[ -f ci-output/academic-translate.tar.gz && -f ci-output/academic-translate.sha256 ]] || { log '缺少发布包，请先构建'; exit 1; }
+    command -v sshpass >/dev/null || { log '远程部署需要 sshpass'; exit 1; }
+    local opts=(-o StrictHostKeyChecking=accept-new -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1)
+    export SSHPASS="$DEPLOY_SSH_PASSWORD"
+    local remote_stage
+    remote_stage=$(sshpass -e ssh "${opts[@]}" "$DEPLOY_SSH" 'mktemp -d /tmp/academic-translate-deploy.XXXXXX')
+    remote_stage=${remote_stage//$'\r'/}
+    remote_stage=${remote_stage//$'\n'/}
+    [[ "$remote_stage" =~ ^/tmp/academic-translate-deploy\.[A-Za-z0-9]+$ ]] || { unset SSHPASS; log '远程临时目录无效'; exit 1; }
+    sshpass -e ssh "${opts[@]}" "$DEPLOY_SSH" "mkdir -p '$remote_stage/scripts' '$remote_stage/ci-output'"
+    sshpass -e scp "${opts[@]}" scripts/jenkins.sh "$DEPLOY_SSH:$remote_stage/scripts/jenkins.sh"
+    sshpass -e scp "${opts[@]}" ci-output/academic-translate.tar.gz ci-output/academic-translate.sha256 "$DEPLOY_SSH:$remote_stage/ci-output/"
+    log "发布到 $DEPLOY_SSH:$APP_HOME"
+    local rc=0
+    sshpass -e ssh "${opts[@]}" "$DEPLOY_SSH" "cd '$remote_stage' && APP_HOME='$APP_HOME' APP_PORT='$APP_PORT' TARGET_HOST='$TARGET_HOST' PYTHON_BIN='$PYTHON_BIN' SYSTEMD_PREINSTALLED='${SYSTEMD_PREINSTALLED:-false}' BUILD_NUMBER='${BUILD_NUMBER:-}' RELEASE_ONLY=true bash scripts/jenkins.sh deploy" || rc=$?
+    sshpass -e ssh "${opts[@]}" "$DEPLOY_SSH" "rm -rf '$remote_stage'" || true
+    unset SSHPASS
+    [[ "$rc" -eq 0 ]]
+}
 deploy() {
+    if [[ -n "${DEPLOY_SSH:-}" ]]; then
+        remote_deploy
+        return
+    fi
     check
+    align_preinstalled_home
+    log "部署目录 $APP_HOME"
     mkdir -p "$APP_HOME/releases" "$APP_HOME/shared/data" "$APP_HOME/shared/logs" "$APP_HOME/shared/fonts"
     exec 9>"$APP_HOME/deploy.lock"
     flock -n 9 || { log '其他发布正在运行'; exit 1; }

@@ -219,7 +219,7 @@ flowchart LR
 
 开发入口为 `app.main:app`，前端另起 Vite；生产入口为 [app.web](backend/app/web.py)，使用 `FRONTEND_DIST` 托管前端构建产物。`vite preview` 未配置 API 代理，不能直接替代上述完整启动方式。
 
-[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验；部署前检查索引中是否存在运行任务，切换 `current` 链接并重启服务，健康检查失败时尝试回滚代码版本。脚本使用 `APP_HOME=${HOME}/academic-translate`，预安装 systemd 模板固定 `/data/jenkins/academic-translate`，需确保执行用户 HOME 与模板路径一致；持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。预安装模板见 [systemd 服务](deploy/academic-translate.service)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
+[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验；部署前检查索引中是否存在运行任务，切换 `current` 链接并重启服务，健康检查失败时尝试回滚代码版本。UAT 任务部署到构建节点的 `/software_team/app/academic-translate`；PRD 任务经 SSH 部署到 `10.1.5.220` 的 `/home/webmaster/app/academic-translate`。构建节点上若已预安装 systemd 且只允许重启服务，脚本把原服务目录链接到新的 UAT 目录，不改单元文件。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。预安装模板见 [systemd 服务](deploy/academic-translate.service)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
 
 ### 环境准备
 
