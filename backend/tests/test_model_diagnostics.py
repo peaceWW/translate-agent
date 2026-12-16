@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from app.models.schemas import LLMConfig, LayoutBlock, BBox, BlockType
 from app.services.llm import LLMService
+from app.core.config import Settings
 from app.services.layout_strategy import bind_style_library, tag_page_chrome, resolve_compose_plan
 from app.services.translation_validation import is_literal
 from app.services.translation_prompt import translation_system
@@ -11,6 +12,7 @@ from app.services.translation_prompt import translation_system
 class ModelDiagnosticsTests(unittest.TestCase):
     def test_connection_checks_effective_models_and_real_image_input(self):
         service = LLMService()
+        service.settings = Settings(_env_file=None)
         cfg = LLMConfig(model='reason', api_key='reason-key', translation_model='translate',
                         translation_api_key='translate-key', translation_base_url='https://translation.example/v1',
                         vision_model='vision', vision_api_key='vision-key', vision_base_url='https://vision.example/v1')
