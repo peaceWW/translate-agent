@@ -74,7 +74,7 @@ export default function Auth({ children }: { children: ReactNode }) {
     try {
       const result = await request<{ logout_url?: string }>('/api/auth/logout', { method: 'POST' })
       setUser(null)
-      location.assign(result.logout_url || '/api/auth/oidc/logged-out')
+      location.assign(result.logout_url || '/')
     } catch {
       setError('退出结果尚未确认，请重试或联系管理员。')
     } finally { loggingOut.current = false; setBusy(false) }

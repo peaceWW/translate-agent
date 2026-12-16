@@ -9,8 +9,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # Production defaults to SSO and fails closed until OIDC is configured.
-    auth_mode: str = Field(default="sso", pattern="^(sso|local)$")
+    # dev 分支仅用于本地启动测试：默认本地账号登录，跳过单点登录。
+    # 生产（main）默认 sso 并在未配置 OIDC 时拒绝启动；部署不得使用 dev 分支，
+    # 合并 dev 回 main 前必须把本默认值恢复为 "sso"。
+    auth_mode: str = Field(default="local", pattern="^(sso|local)$")
     oidc_issuer_uri: str = ""
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
