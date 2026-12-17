@@ -6,6 +6,7 @@ import unicodedata
 from collections import Counter
 
 from app.models.schemas import LayoutBlock, TranslatedBlock
+from app.services.protection import UNIT, RASTER_QUANTITY
 from app.services.document_structure import is_shell_block, restore_toc_numbers, is_script_symbol
 
 ICON = re.compile(r'\[\[ICON:([^\]]+)\]\]')
@@ -36,12 +37,19 @@ def is_literal(text: str) -> bool:
     return bool(lines) and all(literal(line) for line in lines)
 
 
+_NEGATIVE_QUANTITY = re.compile(r'[−-]\s*(\d+(?:\.\d+)?(?:[eE][+−-]?\d+)?)\s*(' + UNIT + r')(?![A-Za-z0-9])')
+
+
 def translation_issue(source: str, target: str, target_lang: str = 'zh') -> str | None:
     if not target.strip():
         return '译文为空'
     expected, actual = Counter(ICON.findall(source)), Counter(ICON.findall(target))
     if any(not key.isdigit() for key in actual) or expected != actual:
         return '图标占位符缺失、重复或编号无效'
+    if expected and Counter(RASTER_QUANTITY.findall(source)) - Counter(RASTER_QUANTITY.findall(target)):
+        return '图片单位与数值未保持对应'
+    if '−' in source and Counter(_NEGATIVE_QUANTITY.findall(source)) - Counter(_NEGATIVE_QUANTITY.findall(target)):
+        return '负数物理量的符号、数值或单位缺失'
     if is_literal(source):
         if is_shell_block(source):
             return None if source.strip() == target.strip() else '操作命令被改写'

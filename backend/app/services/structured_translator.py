@@ -119,6 +119,9 @@ class StructuredTranslator:
             skeleton=json.dumps(skeleton_for_prompt(unit), ensure_ascii=False, indent=2),
             texts=json.dumps(texts, ensure_ascii=False, indent=2),
         )
+        if any('[[ICON:' in segment.source for segment in unit.segments if segment.type == SegmentType.TEXT):
+            prompt += ("\n行内变量：每个 [[ICON:数字]] 代表一个完整的原文对象。"
+                       "请在对应译文中原样保留每个标记一次，保持与描述的对应关系，不要翻译或重编号。")
         if layout_hint:
             prompt += f"\n排版约束：{layout_hint}"
         cfg = (config or self.llm.load_config()).effective_translation_config()

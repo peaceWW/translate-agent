@@ -415,6 +415,9 @@ def merge_soft_wrapped_paragraphs(page_blocks: list[LayoutBlock]) -> int:
             primary.meta["font_size_hint"] = hints[0]
         primary.meta["font_locked"] = True
         primary.meta["line_rects"] = rects
+        signs = [sign for block in cluster for sign in block.meta.get('inline_signs', [])]
+        if signs:
+            primary.meta['inline_signs'] = signs
         if icons:
             primary.meta["inline_icons"] = icons
         apply_annotation(

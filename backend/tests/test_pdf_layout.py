@@ -15,6 +15,37 @@ from app.services.math_layout import (
 
 
 class PDFLayoutTests(unittest.TestCase):
+    def test_single_measurement_and_bounded_column_flow(self):
+        from unittest.mock import patch
+        from app.services import pdf_composer
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'original.pdf'
+            blocks, translations = [], []
+            with fitz.open() as doc:
+                page = doc.new_page(width=400, height=480)
+                for i, y in enumerate((50, 174)):
+                    text = 'An academic paragraph about optical receivers. ' * 5
+                    box = fitz.Rect(40, y, 290, y + 120)
+                    page.insert_textbox(box, text, fontsize=10)
+                    blocks.append(LayoutBlock(source_id=str(i), page=1, type=BlockType.PARAGRAPH,
+                        bbox=BBox(x0=40, y0=y, x1=290, y1=y + 120), text=text,
+                        meta={'font_size_hint': 10, 'align': 'left'}))
+                    translations.append(TranslatedBlock(source_id=str(i), page=1, type=BlockType.PARAGRAPH,
+                        source_text=text, translated_text='光接收器的灵敏度和动态范围。' * 5, translate=True))
+                doc.save(source)
+            report = {}
+            with patch.object(pdf_composer, '_probe_layout', wraps=pdf_composer._probe_layout) as probe:
+                PDFComposerService().compose(source, root / 'out.pdf', blocks, translations, report=report)
+            self.assertEqual(probe.call_count, 2)
+            self.assertFalse(report['retained_blocks'])
+            first, second = report['layout_decisions']
+            self.assertEqual(first['font_size_used'], 10)
+            self.assertGreater(first['line_height'], 1.2)
+            self.assertLessEqual(first['line_height'], 1.5)
+            self.assertGreater(second['shift_up_pt'], 0)
+            self.assertLessEqual(second['shift_up_pt'], 40 * second['line_height'])
+
     def test_product_heading_never_loses_prefix_to_glossary_parser(self):
         from app.services.layout_strategy import resolve_compose_plan, parse_terms_entries
         block = LayoutBlock(source_id='heading', page=1, type=BlockType.SECTION,

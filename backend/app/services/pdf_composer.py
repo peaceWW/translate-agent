@@ -18,6 +18,7 @@ from app.services.compose_strategies import (
     _shrink_prepared_pair,
     _preview_text,
     _record_layout_decision,
+    _probe_layout,
 )
 from app.services.document_structure import is_shell_block, is_script_symbol
 from app.services.layout_strategy import StrategyId, is_terms_abbrev_key, resolve_compose_plan
@@ -35,9 +36,7 @@ import logging
 import re
 import unicodedata
 
-LAYOUT_VERSION = 30
-# 正文初始字号比原文小一磅，减少中文回填时的换行和溢出。
-BODY_FONT_REDUCE_PT = 1.0
+LAYOUT_VERSION = 33
 logger = logging.getLogger(__name__)
 
 # Overlap thresholds — relative to block area to avoid false positives from
@@ -47,6 +46,31 @@ _OVERLAP_RATIO_INITIAL = 0.10  # 10% of block area — initial protected-region 
 _OVERLAP_RATIO_PREPARED = 0.15 # 15% of block area — second-pass & prepared-vs-prepared check
 
 _ABSORB_RE = re.compile(r'^\[MERGED_INTO:(.+?)\]$')
+
+
+def _close_column_gaps(safe, decisions, obstacles):
+    """Move adjacent body paragraphs into verified blank space, at most four lines."""
+    preceding = []
+    for block, rect, html, _, _, _, _, floating in sorted(safe, key=lambda entry: entry[1].y0):
+        info = decisions[block.source_id]
+        body = (info['element'] == 'paragraph' and info['strategy_id'] == StrategyId.BODY_FLOW.value
+                and not block.meta.get('inline_icons') and not floating and isinstance(html, str) and '<img' not in html)
+        above = [item for item in preceding if item[0].x0 < rect.x1 and item[0].x1 > rect.x0]
+        if body and above:
+            previous, prior, eligible = max(above, key=lambda item: item[0].y1)
+            line = info['font_size_used'] * info['line_height']
+            if (eligible and abs(previous.x0 - rect.x0) <= line * 2
+                    and abs(previous.x1 - rect.x1) <= line
+                    and 0 <= rect.y0 - previous.y1 - prior.get('shift_up_pt', 0) <= line
+                    and abs(prior['font_size_used'] - info['font_size_used']) < .5):
+                shift = min(4 * line, prior['spare_height'] - .5 * line)
+                strip = fitz.Rect(rect.x0, rect.y0 - shift, rect.x1, rect.y0)
+                if shift > 1 and not any(strip.intersects(r) for r in obstacles):
+                    rect.y0 -= shift
+                    rect.y1 -= shift
+                    info['bbox'] = tuple(rect)
+                    info['shift_up_pt'] = shift
+        preceding.append((rect, info, body))
 
 
 def _assert_image_inventory(source: fitz.Page, target: fitz.Page) -> None:
@@ -110,14 +134,12 @@ def _is_inline_icon_rect(rect: fitz.Rect, originals: list[LayoutBlock]) -> bool:
     if rect.is_empty or rect.get_area() < 1:
         return False
     for block in originals:
-        candidates = []
-        for icon in _reflow_icons(block):
-            bb = icon.get('bbox')
-            if bb and len(bb) >= 4:
-                candidates.append(fitz.Rect(bb))
-        for other in candidates:
-            if max(abs(a - b) for a, b in zip(rect, other)) <= 1:
-                return True
+        if not block.translate:
+            continue
+        for icon in [*_reflow_icons(block), *block.meta.get('inline_signs', [])]:
+            for box in icon.get('parts') or [icon.get('bbox')]:
+                if box and len(box) == 4 and max(abs(a - b) for a, b in zip(rect, box)) <= .1:
+                    return True
     return False
 
 
@@ -291,11 +313,9 @@ class PDFComposerService:
                         control_maps=control_maps,
                         background_art=background_art,
                         backgrounds=backgrounds,
-                        retain=self._retain,
-                        contains_text=self._contains_text)
-                    # Try a smaller free rectangle and re-fit both translations.
-                    # If that is impossible retain both originals, never delete
-                    # a translation merely because its source box is smaller.
+                        retain=self._retain)
+                    decisions = {d['source_id']: d for d in report['layout_decisions']}
+                    # Resolve geometry before the single pre-redaction check.
                     overlaps_small = set()
                     for i in range(len(prepared)):
                         for j in range(i + 1, len(prepared)):
@@ -303,43 +323,16 @@ class PDFComposerService:
                             if not _significant_overlap(item[1], other[1], _OVERLAP_RATIO_PREPARED):
                                 continue
                             pair = _shrink_prepared_pair(item[1], other[1])
-                            fits = pair is not None
-                            refitted = []
-                            if pair:
-                                for entry, candidate in zip((item, other), pair):
-                                    initial_size = float(re.search(r'font-size:([\d.]+)pt', entry[3]).group(1))
-                                    minimum = float((entry[0].meta.get('style') or {}).get('min_font_size') or 7)
-                                    fitted_css = None
-                                    for factor in (1, .95, .90, .85, .78, .70, .62):
-                                        candidate_size = max(minimum, initial_size * factor)
-                                        css_again = re.sub(r'font-size:[\d.]+pt', f'font-size:{candidate_size:.2f}pt', entry[3])
-                                        with fitz.open() as trial:
-                                            tp = trial.new_page(width=page.rect.width, height=page.rect.height)
-                                            spare, _ = _insert_layout_html(tp, candidate, entry[2],
-                                                css=css_again, scale_low=entry[4], archive=entry[6])
-                                        if spare >= 0:
-                                            fitted_css = css_again
-                                            break
-                                    if fitted_css is None:
-                                        fits = False
-                                    refitted.append((entry[0], candidate, entry[2], fitted_css,
-                                                     *entry[4:]))
-                            if fits:
-                                prepared[i], prepared[j] = refitted
-                                for entry, box in zip((item, other), pair):
-                                    for decision in report['layout_decisions']:
-                                        if decision['source_id'] == entry[0].source_id:
-                                            decision['bbox'] = tuple(box)
-                                            decision['bbox_adjust'] = 'separate overlapping regions'
-                                            fitted_entry = prepared[i] if entry is item else prepared[j]
-                                            used = float(re.search(r'font-size:([\d.]+)pt', fitted_entry[3]).group(1))
-                                            decision['font_size_used'] = used
-                                            decision['font_scale'] = used / decision['font_size_src']
-                            else:
+                            if pair is None:
                                 overlaps_small.update((item[0].source_id, other[0].source_id))
+                                continue
+                            for index, box in zip((i, j), pair):
+                                entry = prepared[index]
+                                prepared[index] = (entry[0], box, *entry[2:])
+                                decisions[entry[0].source_id]['bbox_adjust'] = 'separate overlapping regions'
                     safe = []
                     for item in prepared:
-                        block, rect, html, css, floor, line_rects, archive, floating = item
+                        block, rect, html, css, floor, line_rects, archive, floating, prose = item
                         if block.source_id in overlaps_small:
                             self._retain(report, block, '与相邻译文区域重叠且无法安全分隔，已保留原文')
                             continue
@@ -360,14 +353,17 @@ class PDFComposerService:
                         )):
                             self._retain(report, block, '与公式或图形保护区相交，已保留原文')
                             continue
-                        if adjusted != rect:
-                            with fitz.open() as trial:
-                                trial_page = trial.new_page(width=page.rect.width, height=page.rect.height)
-                                spare, _ = _insert_layout_html(trial_page, adjusted, html,
-                                    css=css, scale_low=floor, archive=archive)
-                            if spare < 0:
-                                self._retain(report, block, '避让保护区后无法容纳译文，已保留原文')
-                                continue
+                        decision = decisions[block.source_id]
+                        decision['bbox'] = tuple(adjusted)
+                        status, spare = _probe_layout(page, adjusted, html, css, archive, prose, self._contains_text)
+                        if status != 'ok':
+                            reason = {'missing': '译文字形完整性检查未通过', 'clip': '译文超出栏宽',
+                                      'overflow': '译文超出可用高度'}[status]
+                            decision['result'] = '保留原文:' + reason
+                            self._retain(report, block, reason + '，已保留原文')
+                            continue
+                        decision['spare_height'] = spare
+                        decision['result'] = '采用'
                         safe.append((block, adjusted, html, css, floor, line_rects, archive, floating))
                     raw_glyphs = source[page_index].get_text(
                         'rawdict', flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)['blocks']
@@ -375,6 +371,8 @@ class PDFComposerService:
                     for item in safe:
                         safe_block,_,_,_,_,line_rects,_,_ = item
                         source_rects = [*line_rects, *absorb_redacts.get(safe_block.source_id, [])]
+                        if safe_block.meta.get('drop_cap_bbox'):
+                            source_rects.append(fitz.Rect(safe_block.meta['drop_cap_bbox']))
                         removals = _glyph_redaction_rects(source_rects, raw_glyphs)
                         if not removals:
                             self._retain(report, safe_block, '无法确定原文字形清除范围，已保留原文')
@@ -391,12 +389,14 @@ class PDFComposerService:
                         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
                                               graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                                               text=fitz.PDF_REDACT_TEXT_REMOVE)
+                        remaining = [fitz.Rect(w[:4]) for w in page.get_text('words')]
+                        _close_column_gaps(safe, decisions, hard_locks + soft_locks + remaining)
                     # Never redact image objects: native redaction can remove a different
                     # image in nested PDF content streams. Mask only the old icon footprint.
                     # Source artwork remains embedded; protected-region QA checks visibility.
                     icon_rects = []
                     for block, *_rest in safe:
-                        for icon in _reflow_icons(block):
+                        for icon in [*_reflow_icons(block), *block.meta.get("inline_signs", [])]:
                             bb = icon.get('bbox')
                             if bb and len(bb) >= 4:
                                 icon_rects.append(fitz.Rect(bb))
@@ -411,6 +411,9 @@ class PDFComposerService:
                             raise ValueError(f'第 {block.page} 页排版回填失败，已阻止导出')
                         report['translated_blocks'] += 1
                     retained = {entry['source_id']: entry['reason'] for entry in report['retained_blocks']}
+                    for sid, reason in retained.items():
+                        if sid in decisions:
+                            decisions[sid]['result'] = '保留原文:' + reason
                     for block in originals:
                         tb = translation_map.get(block.source_id)
                         target = block.meta.get('merge_into') or (_parse_absorb_target(tb.translated_text) if tb else None)

@@ -14,6 +14,7 @@ from app.services.protection import (
     DATE_PATTERN,
     FIG_TABLE_PATTERN,
     QUANTITY_PATTERN,
+    RASTER_QUANTITY,
     SCIENTIFIC_SYMBOL_PATTERN,
     SUBSCRIPT_VAR_PATTERN,
     looks_like_formula,
@@ -78,6 +79,7 @@ def _atom_patterns() -> list[tuple[SegmentType, re.Pattern[str]]]:
     return [
         (SegmentType.FIG_REF, FIG_TABLE_PATTERN),
         (SegmentType.CITATION, CITATION_PATTERN),
+        (SegmentType.QUANTITY, RASTER_QUANTITY),
         (SegmentType.QUANTITY, QUANTITY_PATTERN),
         (SegmentType.QUANTITY, DATE_PATTERN),
         (SegmentType.MATH, re.compile(r'[A-Za-zα-ωΑ-Ω0-9]*<(?:sub|sup)>.*?</(?:sub|sup)>', re.S)),
