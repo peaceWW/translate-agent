@@ -2,8 +2,7 @@ pipeline {
     agent any
     environment {
         PATH = "/opt/academic-translate-tools/bin:/opt/nodejs/bin:${env.PATH}"
-        UV_DEFAULT_INDEX = 'https://pypi.tuna.tsinghua.edu.cn/simple'
-        UV_HTTP_TIMEOUT = '60'
+        BUILD_PYPI_INDEX = 'https://pypi.tuna.tsinghua.edu.cn/simple'
     }
     options {
         disableConcurrentBuilds()
@@ -13,7 +12,6 @@ pipeline {
     }
     parameters {
         booleanParam(name: 'DEPLOY', defaultValue: true, description: '构建后通过 SSH 部署到任务所属环境；关闭则仅构建测试')
-        string(name: 'APP_PORT', defaultValue: '9011', description: '仅回环后端端口；HTTPS9010由Nginx提供')
         string(name: 'UAT_DEPLOY_HOST', defaultValue: '192.168.21.121', description: 'UAT 部署主机')
         string(name: 'UAT_DEPLOY_USER', defaultValue: 'wuzhiyuan', description: 'UAT 部署 SSH 用户')
         string(name: 'UAT_APP_ROOT', defaultValue: '/software_team/app', description: 'UAT 应用父目录，实际目录为其下 academic-translate')
@@ -64,17 +62,18 @@ pipeline {
                             error('UAT 参数与 192.168.21.121 / wuzhiyuan / /software_team/app 不一致')
                         }
                     }
-                    withCredentials([usernamePassword(credentialsId: cred, usernameVariable: 'DEPLOY_SSH_USER', passwordVariable: 'DEPLOY_SSH_PASSWORD')]) {
-                        if (env.DEPLOY_SSH_USER != userName) {
-                            error("${envName} 凭据用户与部署用户 ${userName} 不一致")
+                    def port = isPrd ? '9012' : '9011'
+                    withEnv(["APP_PORT=${port}", "TARGET_HOST=${host}", "APP_HOME=${root}/academic-translate", "DEPLOY_ENV=${envName}"]) {
+                        withCredentials([usernamePassword(credentialsId: cred, usernameVariable: 'DEPLOY_SSH_USER', passwordVariable: 'DEPLOY_SSH_PASSWORD')]) {
+                            if (env.DEPLOY_SSH_USER != userName) {
+                                error('凭据用户与部署环境不一致')
+                            }
+                            sh '''
+                                set +x
+                                export DEPLOY_SSH="$DEPLOY_SSH_USER@$TARGET_HOST"
+                                bash scripts/jenkins.sh deploy
+                            '''
                         }
-                        sh """
-                            export DEPLOY_SSH="\$DEPLOY_SSH_USER@${host}"
-                            export APP_HOME='${root}/academic-translate'
-                            export TARGET_HOST='${host}'
-                            export DEPLOY_ENV='${envName}'
-                            bash scripts/jenkins.sh deploy
-                        """
                     }
                 }
             }

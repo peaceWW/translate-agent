@@ -46,12 +46,32 @@ assert_release_target() {
     [[ "$(id -un)" == "$expect_user" ]] || { log "当前用户 $(id -un) 与环境 $DEPLOY_ENV 不匹配"; exit 1; }
     on_target_host || { log "当前节点不是目标 $TARGET_HOST"; exit 1; }
 }
-install_dependencies() {
-    if command -v uv >/dev/null 2>&1; then
-        uv pip install --python "$1" -r "${2:-backend/requirements.txt}"
-    else
-        "$1" -m pip install -r "${2:-backend/requirements.txt}"
-    fi
+verify_dependencies() {
+    local python=$1 requirements=$2
+    "$python" - "$requirements" <<'PY'
+import importlib.metadata as metadata
+import pathlib
+import sys
+
+errors = []
+for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf8").splitlines():
+    line = raw.partition("#")[0].strip()
+    if not line:
+        continue
+    package, sep, expected = line.partition("==")
+    if not sep:
+        sys.exit(f"无法校验未锁定版本的依赖 {line}")
+    name = package.partition("[")[0]
+    try:
+        actual = metadata.version(name)
+    except metadata.PackageNotFoundError:
+        actual = "未安装"
+    if actual != expected:
+        errors.append(f"{line}（当前 {actual}）")
+if errors:
+    sys.exit("请在服务器手动安装或更新以下依赖：\n" + "\n".join(errors))
+PY
+    "$python" -m pip --isolated --disable-pip-version-check check
 }
 configure_fonts() {
     # Package-provided Noto fonts, or administrator-supplied files. Never silently
@@ -68,10 +88,17 @@ check() {
     [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { log '需要 Linux x86_64 Jenkins 节点'; exit 1; }
     [[ "$APP_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( APP_PORT >= 1024 && APP_PORT <= 65535 )) || { log "APP_PORT 必须在 1024–65535 之间"; exit 1; }
     [[ "$APP_HOME" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { log '部署路径不得含空格或特殊字符'; exit 1; }
+    local cmd
+    local -a required=("$PYTHON_BIN" tar curl flock sha256sum)
     if [[ ${RELEASE_ONLY:-false} == true ]]; then
-        for cmd in "$PYTHON_BIN" tar curl flock; do command -v "$cmd" >/dev/null; done
+        required+=(systemctl sudo realpath cmp)
     else
-        for cmd in "$PYTHON_BIN" node npm git tar curl flock; do command -v "$cmd" >/dev/null; done
+        required+=(node npm git)
+    fi
+    for cmd in "${required[@]}"; do
+        command -v "$cmd" >/dev/null || { log "节点 $(hostname) 缺少命令 $cmd，请检查安装路径及 PATH"; exit 1; }
+    done
+    if [[ ${RELEASE_ONLY:-false} != true ]]; then
         node -e 'let [a,b]=process.versions.node.split(".").map(Number); if(!((a===20&&b>=19)||(a===22&&b>=12)||a>22))process.exit(1)'
     fi
     "$PYTHON_BIN" -c 'import sys,venv; assert sys.version_info[:2] == (3,13), "需要 Python 3.13"'
@@ -96,26 +123,34 @@ check() {
     configure_fonts
     log '环境检查通过'
 }
-build() {
+build() (
     check
-    "$PYTHON_BIN" -m venv .ci-venv
-    install_dependencies .ci-venv/bin/python
+    local staging
+    staging=$(mktemp -d "$ROOT/ci-output/build.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    "$PYTHON_BIN" -m venv "$staging/venv"
+    local python="$staging/venv/bin/python"
+    # Only the temporary CI test environment installs dependencies.
+    "$python" -m pip --isolated --disable-pip-version-check install --only-binary=:all: \
+        --index-url "${BUILD_PYPI_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+        --timeout 60 --retries 3 -r backend/requirements.txt
+    verify_dependencies "$python" backend/requirements.txt
     # Temporary test data stays out of the deployable artifact.
     export DATA_DIR="$ROOT/ci-output/test-data"
     export BACKEND_LOG="$ROOT/ci-output/backend-test.log"
     export STORAGE_BACKEND=local UPLOAD_TRANSLATED_TO_OSS=false AUTH_MODE=local
     export DATABASE_URL="sqlite:///$DATA_DIR/accounts.sqlite3"
     mkdir -p "$DATA_DIR"
-    (cd backend && ../.ci-venv/bin/python -m scripts.migrate_database)
+    (cd backend && "$python" -m scripts.migrate_database)
     # Build the four font faces before async tests start their timed operations.
-    (cd backend && ../.ci-venv/bin/python -c 'from app.services.pdf_fonts import _measurement_font; [_measurement_font(b,p) for p in ("yahei","simsun") for b in (False,True)]')
-    (cd backend && ../.ci-venv/bin/python -m unittest discover -s tests -v)
+    (cd backend && "$python" -c 'from app.services.pdf_fonts import _measurement_font; [_measurement_font(b,p) for p in ("yahei","simsun") for b in (False,True)]')
+    (cd backend && "$python" -m unittest discover -s tests -v)
     (cd frontend && npm ci && npm run build)
     # Explicit allowlist: no API keys, source PDFs, runtime data or virtualenvs.
     tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/scripts backend/requirements.txt frontend/dist scripts/jenkins.sh
     (cd ci-output && sha256sum academic-translate.tar.gz > academic-translate.sha256)
     log '构建、测试、打包完成'
-}
+)
 remote_deploy() (
     assert_release_target
     [[ "$APP_PORT" =~ ^[1-9][0-9]{3,4}$ && "${BUILD_NUMBER:-0}" =~ ^[0-9]+$ ]] || exit 1
@@ -149,6 +184,8 @@ deploy() {
     fi
     assert_release_target
     RELEASE_ONLY=true
+    PYTHON_BIN="$APP_HOME/shared/.venv/bin/python"
+    [[ -x "$PYTHON_BIN" ]] || { log "请先手动创建 Python 3.13 虚拟环境：$APP_HOME/shared/.venv 并安装 backend/requirements.txt"; exit 1; }
     check
     log "部署目录 $APP_HOME"
     exec 9>>"$APP_HOME/deploy.lock"
@@ -163,8 +200,8 @@ deploy() {
     release="$APP_HOME/releases/$(date +%Y%m%d%H%M%S)-${BUILD_NUMBER:-local}"
     mkdir "$release"
     tar -xzf ci-output/academic-translate.tar.gz -C "$release"
-    "$PYTHON_BIN" -m venv "$release/.venv"
-    install_dependencies "$release/.venv/bin/python" "$release/backend/requirements.txt"
+    verify_dependencies "$PYTHON_BIN" "$release/backend/requirements.txt"
+    ln -s "$APP_HOME/shared/.venv" "$release/.venv"
     # Probe a real Chinese glyph using both configured fonts before switching.
     (cd "$release/backend" && DATA_DIR="$APP_HOME/shared/data" "$release/.venv/bin/python" -c 'from app.services.pdf_fonts import _measurement_font; assert all(_measurement_font(b,p).has_glyph(ord("中")) for p in ("yahei","simsun") for b in (False,True))')
     if systemctl is-active --quiet "$SERVICE"; then

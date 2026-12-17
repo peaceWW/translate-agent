@@ -223,10 +223,19 @@ flowchart LR
 
 #### Jenkins 首次发布准备
 
-1. 构建节点安装 sshpass，核对 SSH 主机指纹，配置对应文件夹凭据。目标机提供 Python 3.13（优先查找 /opt/academic-translate-tools/bin）、venv、Noto CJK 字体及依赖下载环境。
+1. 构建节点使用 sshpass 和临时 Python 3.13 环境运行测试。目标机需管理员预装 Python 3.13、venv、pip 及 Noto CJK 字体。发布只校验依赖并将每个版本的 .venv 链接到 shared/.venv。依赖升级前备份旧虚拟环境，代码回滚不会自动恢复依赖。将同一提交的 backend/requirements.txt 上传到目标机，以部署账号在该文件所在目录执行以下命令。若已有运行中的服务，先安排维护窗口，避免原地修改运行中的依赖。
+
+   ```bash
+   APP=/home/webmaster/app/academic-translate  # UAT 改为 /software_team/app/academic-translate
+   mkdir -p "$APP"/{releases,shared/{data,logs,fonts}}
+   python3.13 -m venv "$APP/shared/.venv"
+   "$APP/shared/.venv/bin/python" -m pip install -r requirements.txt
+   "$APP/shared/.venv/bin/python" -m pip check
+   ```
+
 2. 管理员备份数据库和应用数据，暂停旧服务写入，核对 shared 中配置、证书、数据及绝对路径。处理旧 current 链接和 deploy.lock 的属主。不要将指向 /data/jenkins 的链接作为回滚版本。核对数据库版本兼容性后再切换。
 3. 在目标应用目录准备 releases、shared/{data,logs,fonts} 和 shared/backend.env，部署用户须可写目录并可读配置。限制应用目录权限为 0750，配置文件为 0600。禁止共享可写的应用根目录。
-4. 管理员按环境安装 deploy/academic-translate.service 和 deploy/academic-translate.sudoers。模板默认 UAT，PRD 将用户替换为 webmaster、根路径替换为 /home/webmaster/app。核对字体路径与端口，用 visudo -cf 校验 sudoers，配置文件由 root 持有，sudoers 权限 0440。执行 systemctl daemon-reload 和 systemctl enable academic-translate，首次发布由流水线启动。
+4. 管理员按环境安装 deploy/academic-translate.service 和 deploy/academic-translate.sudoers。模板默认 UAT，PRD 将用户替换为 webmaster、根路径替换为 /home/webmaster/app，服务端口和反向代理上游由 9011 改为 9012。核对字体路径与端口，用 visudo -cf 校验 sudoers，配置文件由 root 持有，sudoers 权限 0440。执行 systemctl daemon-reload 和 systemctl enable academic-translate，首次发布由流水线启动。
 5. 先关闭 DEPLOY 验证构建。日常发布仅允许重启或停止该服务，不自动安装服务或搬迁数据。
 
 
