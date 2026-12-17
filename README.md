@@ -219,7 +219,16 @@ flowchart LR
 
 开发入口为 `app.main:app`，前端另起 Vite；生产入口为 [app.web](backend/app/web.py)，使用 `FRONTEND_DIST` 托管前端构建产物。`vite preview` 未配置 API 代理，不能直接替代上述完整启动方式。
 
-[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验；部署前检查索引中是否存在运行任务，切换 `current` 链接并重启服务，健康检查失败时尝试回滚代码版本。UAT 任务部署到构建节点的 `/software_team/app/academic-translate`；PRD 任务经 SSH 部署到 `10.1.5.220` 的 `/home/webmaster/app/academic-translate`。构建节点上若已预安装 systemd 且只允许重启服务，脚本把原服务目录链接到新的 UAT 目录，不改单元文件。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。预安装模板见 [systemd 服务](deploy/academic-translate.service)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
+[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验。UAT 与 PRD 都用对应 SSH 凭据上传发布包：UAT 为 `wuzhiyuan@192.168.21.121:/software_team/app/academic-translate`，PRD 为 `webmaster@10.1.5.220:/home/webmaster/app/academic-translate`。目标机只解压本次构建、切换 `current` 并重启服务，不搬迁旧目录。健康检查失败时恢复上一版代码。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。服务模板见 [systemd 服务](deploy/academic-translate.service)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
+
+#### Jenkins 首次发布准备
+
+1. 构建节点安装 sshpass，核对 SSH 主机指纹，配置对应文件夹凭据。目标机提供 Python 3.13（优先查找 /opt/academic-translate-tools/bin）、venv、Noto CJK 字体及依赖下载环境。
+2. 管理员备份数据库和应用数据，暂停旧服务写入，核对 shared 中配置、证书、数据及绝对路径。处理旧 current 链接和 deploy.lock 的属主。不要将指向 /data/jenkins 的链接作为回滚版本。核对数据库版本兼容性后再切换。
+3. 在目标应用目录准备 releases、shared/{data,logs,fonts} 和 shared/backend.env，部署用户须可写目录并可读配置。限制应用目录权限为 0750，配置文件为 0600。禁止共享可写的应用根目录。
+4. 管理员按环境安装 deploy/academic-translate.service 和 deploy/academic-translate.sudoers。模板默认 UAT，PRD 将用户替换为 webmaster、根路径替换为 /home/webmaster/app。核对字体路径与端口，用 visudo -cf 校验 sudoers，配置文件由 root 持有，sudoers 权限 0440。执行 systemctl daemon-reload 和 systemctl enable academic-translate，首次发布由流水线启动。
+5. 先关闭 DEPLOY 验证构建。日常发布仅允许重启或停止该服务，不自动安装服务或搬迁数据。
+
 
 ### 环境准备
 

@@ -1,2 +1,4 @@
 *.sh text eol=lf
 Jenkinsfile text eol=lf
+deploy/*.service text eol=lf
+deploy/*.sudoers text eol=lf

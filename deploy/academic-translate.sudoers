@@ -1,1 +1,2 @@
-jenkins ALL=(root) NOPASSWD: /usr/bin/systemctl restart academic-translate, /usr/bin/systemctl stop academic-translate
+# UAT only. For PRD replace wuzhiyuan with webmaster before installing.
+wuzhiyuan ALL=(root) NOPASSWD: /usr/bin/systemctl restart academic-translate, /usr/bin/systemctl stop academic-translate
