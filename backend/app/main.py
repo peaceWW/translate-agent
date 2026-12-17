@@ -23,9 +23,9 @@ async def lifespan(app):
     lease = WorkspaceLease(settings.data_dir)
     lease.acquire()
     try:
-        from app.services.accounts import reset_all_model_configs
+        from app.services.accounts import global_model_config
         from app.services.blocking import run_blocking
-        await run_blocking(reset_all_model_configs)
+        await run_blocking(global_model_config)
         # Reload only after gaining the writer lease, then reconcile interrupted work.
         agent = documents.document_agent.resolve() if hasattr(documents.document_agent, "resolve") else documents.document_agent
         app.state.document_agent = agent

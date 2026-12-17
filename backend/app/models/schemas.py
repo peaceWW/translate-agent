@@ -88,9 +88,9 @@ class TranslateRequest(BaseModel):
 class LLMConfig(BaseModel):
     protected_terms: list[str] = Field(default_factory=list)
     provider: str = "deepseek"
-    model: str = "deepseek-flash"
+    model: str = "DeepSeek-V4.1-Flash-1017"
     api_key: str = ""
-    base_url: str = "https://api.deepseek.com/v1"
+    base_url: str = "http://192.168.21.199:8008/v1"
     max_tokens: int = 16384
     system_prompt: str = (
         "你是一位专业的学术论文翻译助手。请准确翻译学术内容，"

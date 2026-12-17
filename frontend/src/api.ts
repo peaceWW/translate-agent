@@ -94,20 +94,5 @@ export const api = {
 
   modelHealth: (force = false) =>
     request<ModelHealth>(`/api/llm/health${force ? '?force=1' : ''}`),
-  getDeepseekPreset: () => request<LLMConfig>('/api/llm/preset/deepseek'),
-  getLLMConfig: () => request<LLMConfig>('/api/llm/config/raw'),
-
-  saveLLMConfig: (config: LLMConfig) =>
-    request<LLMConfig>('/api/llm/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    }),
-
-  testLLM: (config: LLMConfig) =>
-    request<{ ok: boolean; message: string; checks: { role: string; label: string; model: string; inherited: boolean; ok: boolean; status: string; message: string }[] }>('/api/llm/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    }),
+  testLLM: () => request<{ ok: boolean; message: string; checks: { role: string; label: string; message: string }[] }>('/api/llm/test', { method: 'POST' }),
 }

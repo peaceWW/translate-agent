@@ -121,7 +121,7 @@ class OIDCTests(unittest.TestCase):
     def test_migration_idempotent_and_refuses_future(self):
         upgrade(self.db,metadata)
         with self.db.begin() as db:
-            self.assertEqual(list(db.execute(select(versions.c.version)).scalars()),[1,2,3])
+            self.assertEqual(list(db.execute(select(versions.c.version)).scalars()),[1,2,3,4])
             db.execute(versions.insert().values(version=999,description='future'))
         with self.assertRaises(RuntimeError):upgrade(self.db,metadata)
 
@@ -221,7 +221,7 @@ class OIDCTests(unittest.TestCase):
         upgrade(self.db, metadata)
         with self.db.connect() as db:
             self.assertEqual(db.execute(select(users.c.id)).scalars().all(), ['old'])
-            self.assertEqual(db.execute(select(versions.c.version)).scalars().all(), [1,2,3])
+            self.assertEqual(db.execute(select(versions.c.version)).scalars().all(), [1,2,3,4])
 
 class SignedTokenTests(unittest.IsolatedAsyncioTestCase):
     async def test_id_token_rejects_bad_nonce_audience_issuer_expiry_and_signature(self):

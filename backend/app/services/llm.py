@@ -61,56 +61,12 @@ class LLMService:
         self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
         self._probe_lock = asyncio.Lock()
 
-    def deepseek_config(self) -> LLMConfig:
-        # Server-owned preset: endpoint/model/key come from Settings so each
-        # environment (dev .env vs deployment env) pins one endpoint for every
-        # account and role; user-supplied values are still discarded by
-        # normalize_config. Code defaults keep the official DeepSeek endpoint.
-        base_url = self.settings.llm_base_url
-        model = self.settings.llm_model
-        api_key = self.settings.llm_api_key or self.settings.deepseek_api_key
-        return LLMConfig(
-            provider="deepseek",
-            model=model,
-            base_url=base_url,
-            max_tokens=16384,
-            api_key=api_key,
-            translation_model=model,
-            translation_base_url=base_url,
-            translation_api_key=api_key,
-            vision_model=model,
-            vision_base_url=base_url,
-            vision_api_key=api_key,
-        )
-
-    def normalize_config(self, config: LLMConfig) -> LLMConfig:
-        """Enforce the server-owned DeepSeek preset for every account and role."""
-        cfg = config.model_copy()
-        fixed = self.deepseek_config()
-        for prefix in ("", "translation_", "vision_"):
-            for field in ("model", "base_url", "api_key"):
-                setattr(cfg, prefix + field, getattr(fixed, prefix + field))
-        cfg.provider = fixed.provider
-        cfg.max_tokens = fixed.max_tokens
-        cfg.system_prompt = fixed.system_prompt
-        return cfg
-
     def load_config(self) -> LLMConfig:
-        path = self.settings.config_path
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return self.normalize_config(LLMConfig.model_validate(data))
-        return self.deepseek_config()
-
-    def save_config(self, config: LLMConfig) -> LLMConfig:
-        config = self.normalize_config(config)
-        path = self.settings.config_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(config.model_dump_json(indent=2), encoding="utf-8")
-        return config
+        from app.services.accounts import global_model_config
+        return global_model_config()
 
     def _client(self, config: Optional[LLMConfig] = None) -> AsyncOpenAI:
-        cfg = self.normalize_config(config) if config else self.load_config()
+        cfg = config or self.load_config()
         key = (cfg.api_key or "EMPTY", cfg.base_url)
         if key not in self._clients:
             self._clients[key] = AsyncOpenAI(api_key=key[0], base_url=key[1],
@@ -201,7 +157,7 @@ class LLMService:
         Bypasses _request so an open circuit can still be probed for recovery
         (half-open); the outcome feeds the shared breaker either way.
         """
-        cfg = self.deepseek_config()
+        cfg = await asyncio.to_thread(self.load_config)
         client = self._client(cfg)
         started = perf_counter()
         try:
@@ -259,7 +215,7 @@ class LLMService:
         return {
             "ok": ok,
             "status": "up" if ok else "down",
-            "model": self.deepseek_config().model,
+            "model": (await asyncio.to_thread(self.load_config)).model,
             "message": "模型服务可用" if ok else (
                 f"大模型当前不可用：{_health['probe_message']}"
                 + (f"，{circuit['retry_after_seconds']:.0f} 秒后自动重试" if circuit["open"] else "，请稍后重试")),
@@ -346,7 +302,7 @@ class LLMService:
         temperature: Optional[float] = None,
         config: Optional[LLMConfig] = None,
     ) -> str:
-        cfg = self.normalize_config(config) if config else self.load_config()
+        cfg = config or self.load_config()
         from app.services.personal_terms import term_matches
         active_terms = list(dict.fromkeys(term_matches(user_prompt, cfg.protected_terms)))
         if active_terms:
@@ -378,7 +334,7 @@ class LLMService:
         """Multimodal chat: text prompt plus one or more images (bytes or file paths)."""
         if not images:
             raise ValueError("chat_with_images 需要至少一张图片")
-        cfg = self.normalize_config(config) if config else self.load_config()
+        cfg = config or self.load_config()
         from app.services.personal_terms import term_matches
         active_terms = list(dict.fromkeys(term_matches(user_prompt, cfg.protected_terms)))
         if active_terms:
@@ -405,8 +361,7 @@ class LLMService:
 
     async def test_connection(self, config: Optional[LLMConfig] = None) -> dict:
         """Check every effective endpoint; exercise image input for vision."""
-        supplied = config or self.load_config()
-        cfg = self.normalize_config(supplied)
+        cfg = config or await asyncio.to_thread(self.load_config)
         async def check(role, label, effective, vision=False, enabled=True):
             item = dict(role=role, label=label, model=effective.model,
                         inherited=role != 'reasoning' and not getattr(cfg, role + '_model', ''),
@@ -432,8 +387,7 @@ class LLMService:
                 return dict(item, message='图像输入及识别通过' if vision else '文本请求通过')
             except Exception as exc:
                 message = str(exc)
-                for key in (cfg.api_key, cfg.translation_api_key, cfg.vision_api_key,
-                            supplied.api_key, supplied.translation_api_key, supplied.vision_api_key):
+                for key in (cfg.api_key, cfg.translation_api_key, cfg.vision_api_key):
                     if key:
                         message = message.replace(key, '****')
                 return dict(item, ok=False, status='failed', message=message[:500])

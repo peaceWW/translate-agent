@@ -1,7 +1,7 @@
 """SQLAlchemy persistence boundary for account, session and personal data."""
 import time
 from sqlalchemy import select, delete, update
-from app.services.database import users, sessions, owned, terms, configs, attempts
+from app.services.database import users, sessions, owned, terms, global_config, attempts
 
 
 class AccountRepository:
@@ -59,38 +59,9 @@ class AccountRepository:
         with self.engine().begin() as db:
             db.execute(update(users).where(users.c.id == user_id).values(display_name=name))
 
-    def model_config(self, user_id):
+    def model_config(self):
         with self.engine().connect() as db:
-            return db.execute(select(configs.c.value).where(configs.c.user_id == user_id)).scalar()
-
-    def save_model_config(self, user_id, value):
-        with self.engine().begin() as db:
-            db.execute(select(users.c.id).where(users.c.id == user_id).with_for_update()).first()
-            exists = db.execute(select(configs.c.user_id).where(configs.c.user_id == user_id)).first()
-            if exists:
-                db.execute(update(configs).where(configs.c.user_id == user_id).values(value=value))
-            else:
-                db.execute(configs.insert().values(user_id=user_id, value=value))
-
-    def get_or_create_model_config(self, user_id, factory):
-        with self.engine().begin() as db:
-            db.execute(select(users.c.id).where(users.c.id == user_id).with_for_update()).first()
-            value = db.execute(select(configs.c.value).where(configs.c.user_id == user_id)).scalar()
-            if value is None:
-                value = factory()
-                db.execute(configs.insert().values(user_id=user_id, value=value))
-            return value
-
-    def reset_all_model_configs(self, value):
-        """Reset every existing config and initialize accounts without a config atomically."""
-        with self.engine().begin() as db:
-            user_ids = set(db.execute(select(users.c.id).with_for_update()).scalars())
-            configured = set(db.execute(select(configs.c.user_id)).scalars())
-            db.execute(update(configs).values(value=value))
-            missing = user_ids - configured
-            if missing:
-                db.execute(configs.insert(), [dict(user_id=user_id, value=value) for user_id in missing])
-            return len(user_ids | configured)
+            return db.execute(select(global_config.c.value).where(global_config.c.id == 1)).scalar_one()
 
     def list_terms(self, user_id):
         with self.engine().connect() as db:

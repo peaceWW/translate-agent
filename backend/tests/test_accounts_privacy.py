@@ -22,7 +22,8 @@ class PrivacyTests(unittest.TestCase):
         self.addCleanup(self.mode.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.db = create_engine('sqlite:///'+str(Path(self.tmp.name)/'auth.db'))
-        accounts.metadata.create_all(self.db)
+        from app.services.schema_migrations import upgrade
+        upgrade(self.db, accounts.metadata)
         self.patcher = patch('app.services.accounts.engine', return_value=self.db)
         self.patcher.start()
         self.document_engine = patch('app.api.documents.engine', return_value=self.db)
@@ -79,9 +80,9 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(self.a.post('/api/auth/login',json={'username':'alice','password':'wrong-password'}).status_code,401)
         self.assertEqual(self.a.post('/api/auth/login',json={'username':'alice','password':'testing-secret-123'}).status_code,200)
 
-    def test_personal_model_keys_and_password_not_plaintext(self):
-        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,200)
-        self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'****')
+    def test_rejected_personal_keys_and_password_not_plaintext(self):
+        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,405)
+        self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'')
         self.assertNotIn('private-a-secret',self.b.get('/api/llm/config/raw').text)
         with self.db.connect() as db:
             self.assertNotIn('testing-secret',db.execute(select(accounts.users.c.password)).scalar())
@@ -108,57 +109,10 @@ class PrivacyTests(unittest.TestCase):
         apply_terms([b],{2},[])
         self.assertFalse(b.translate)
 
-    def test_all_accounts_reset_including_missing_corrupt_and_custom_configs(self):
-        import json
-        defaults = Settings(_env_file=None, deepseek_api_key='test-fixed-key')
-        with self.db.connect() as db:
-            user_ids = list(db.execute(select(accounts.users.c.id)).scalars())
-        with self.db.begin() as db:
-            db.execute(accounts.configs.insert().values(user_id=user_ids[0], value='{broken json'))
-        with patch('app.services.llm.get_settings', return_value=defaults), patch('app.api.llm.service.settings', defaults):
-            self.assertEqual(accounts.reset_all_model_configs(), 2)
-            self.assertEqual(accounts.reset_all_model_configs(), 2)
-            with self.db.connect() as db:
-                rows = list(db.execute(select(accounts.configs.c.value)).scalars())
-            self.assertEqual(len(rows), 2)
-            for raw in rows:
-                cfg = json.loads(raw)
-                self.assertEqual(cfg['provider'], 'deepseek')
-                for prefix in ('', 'translation_', 'vision_'):
-                    self.assertEqual(cfg[prefix + 'model'], 'deepseek-flash')
-                    self.assertEqual(cfg[prefix + 'api_key'], 'test-fixed-key')
-            custom = LLMConfig(provider='qwen', model='qwen-plus', base_url='https://other.example/v1', api_key='other-key')
-            response = self.a.put('/api/llm/config', json=custom.model_dump())
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json()['model'], 'deepseek-flash')
-            self.assertNotIn('test-fixed-key', response.text)
-            self.db.dispose()
-            for client in (self.a, self.b):
-                self.assertEqual(client.get('/api/llm/config').json()['model'], 'deepseek-flash')
-
-    def test_new_account_and_preset_restore_use_deepseek_for_all_roles(self):
-        defaults = Settings(_env_file=None, deepseek_api_key='test-deepseek-fixed')
-        with patch('app.services.llm.get_settings', return_value=defaults), \
-             patch('app.api.llm.service.settings', defaults):
-            response = self.a.get('/api/llm/config')
-            self.assertEqual(response.status_code, 200)
-            config = response.json()
-            self.assertEqual(config['provider'], 'deepseek')
-            self.assertEqual(config['max_tokens'], 16384)
-            for prefix in ('', 'translation_', 'vision_'):
-                self.assertEqual(config[prefix + 'model'], 'deepseek-flash')
-                self.assertEqual(config[prefix + 'base_url'], 'https://api.deepseek.com/v1')
-                self.assertEqual(config[prefix + 'api_key'], '****')
-            self.assertNotIn('test-deepseek-fixed', response.text)
-            custom = LLMConfig(provider='custom', model='custom-text', base_url='https://custom.example/v1',
-                               api_key='personal-secret', translation_mode='text')
-            self.assertEqual(self.a.put('/api/llm/config', json=custom.model_dump()).status_code, 200)
-            self.assertEqual(self.a.get('/api/llm/config').json()['model'], 'deepseek-flash')
-            preset = self.a.get('/api/llm/preset/deepseek').json()
-            self.assertEqual(self.a.put('/api/llm/config', json=preset).status_code, 200)
-            self.db.dispose()
-            restored = self.a.get('/api/llm/config').json()
-            self.assertEqual(restored, config)
-            with self.db.connect() as db:
-                values = list(db.execute(select(accounts.configs.c.value)).scalars())
-            self.assertTrue(any('test-deepseek-fixed' in value for value in values))
+    def test_shared_model_is_read_only(self):
+        a = self.a.get('/api/llm/config').json()
+        self.assertEqual(a, self.b.get('/api/llm/config').json())
+        self.assertEqual(a['model'], 'DeepSeek-V4.1-Flash-1017')
+        for prefix in ('translation_', 'vision_'):
+            self.assertEqual(a[prefix+'model'], a['model'])
+            self.assertEqual(a[prefix+'base_url'], a['base_url'])

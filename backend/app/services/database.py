@@ -15,6 +15,9 @@ owned = Table('document_owners', metadata, Column('doc_id', String(32), primary_
               Column('user_id', String(32), nullable=False, index=True))
 terms = Table('personal_terms', metadata, Column('id', String(32), primary_key=True),
               Column('user_id', String(32), nullable=False, index=True), Column('term', String(200), nullable=False))
+global_config = Table('global_model_config', metadata, Column('id', Integer, primary_key=True, autoincrement=False),
+                      Column('value', Text, nullable=False))
+# Legacy table retained only for offline account cleanup.
 configs = Table('personal_model_configs', metadata, Column('user_id', String(32), primary_key=True), Column('value', Text, nullable=False))
 attempts = Table('login_attempts', metadata, Column('key', String(64), primary_key=True),
                  Column('count', Integer, nullable=False), Column('until', Integer, nullable=False))
