@@ -28,7 +28,7 @@ pipeline {
         stage('归档发布包') {
             steps { archiveArtifacts artifacts: 'ci-output/*.tar.gz,ci-output/*.sha256', fingerprint: true }
         }
-        stage('部署与健康检查') {
+        stage('部署') {
             when { expression { params.DEPLOY } }
             steps {
                 script {
@@ -81,6 +81,6 @@ pipeline {
     }
     post {
         always { archiveArtifacts artifacts: 'ci-output/*.log', allowEmptyArchive: true }
-        failure { echo '流水线失败，请检查阶段日志；若新版本启动检查失败，部署脚本会尝试恢复旧版本。' }
+        failure { echo '流水线失败，请检查阶段日志；若新版本未能启动，部署脚本会尝试恢复旧版本。' }
     }
 }

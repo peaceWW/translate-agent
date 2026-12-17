@@ -41,7 +41,7 @@
 | 模型集成 | OpenAI Python SDK 1.58.1，通过兼容的 Chat Completions 接口调用模型；asyncio 控制并发与请求预算 |
 | 账户与文件元数据 | SQLAlchemy Core 2.0.36；SQLite 开发默认、MySQL/PyMySQL 可配置；由 `schema_migrations` 管理版本 1 基线，支持旧无版本数据库检查与登记 |
 | 文件与任务状态 | 本地 PDF/JSON；boto3 访问 S3 兼容 OSS，数据库记录对象归属、位置、摘要与状态 |
-| 启动与部署 | Windows PowerShell/bat；Linux Jenkins + shell + systemd；生产 FastAPI 同端口托管构建后的 SPA |
+| 启动与部署 | Windows PowerShell/bat；Linux Jenkins + Shell + Uvicorn；生产 FastAPI 同端口托管构建后的 SPA |
 | 验证 | Python unittest、前端 TypeScript/Vite 构建、依赖样本和服务的浏览器检查脚本 |
 
 `backend/requirements.txt` 是后端直接依赖的唯一来源；根目录 `pyproject.toml` 动态读取该文件，`uv.lock` 已同步。可以沿用 requirements 安装，也可在根目录使用 `uv sync --locked`（此时解释器位于根目录 `.venv`，Windows 管理脚本仍使用 `backend/.venv`）。当前无 Redis、独立持久任务队列或微服务部署。
@@ -188,7 +188,7 @@ Translate-Agent/
 │   ├── src/                 # React 页面、阅读组件、API 与样式
 │   └── checks/              # 浏览器检查脚本
 ├── scripts/                 # Windows 管理脚本与 Linux Jenkins 构建部署
-├── deploy/                  # systemd 服务与 sudoers 模板
+├── deploy/                  # Nginx 代理模板
 ├── Jenkinsfile              # 构建、测试、归档、部署流水线
 ├── docs/                    # 设计方案与问题修复记录
 ├── .runtime/                # 本地服务日志及 PID
@@ -210,7 +210,7 @@ flowchart LR
     Vite -->|代理 API| Main[app.main 9010]
     Jenkins[Jenkins 执行节点] --> Build[后端 unittest 与前端构建]
     Build --> Release[发布包与 releases 目录]
-    Release --> Current[current 链接与 systemd 单 worker]
+    Release --> Current[current 链接与 Uvicorn 单 worker]
     Prod[生产浏览器] --> Web[app.web 9010]
     Current --> Web
     Web --> Shared[shared 数据 配置 日志]
@@ -219,7 +219,7 @@ flowchart LR
 
 开发入口为 `app.main:app`，前端另起 Vite；生产入口为 [app.web](backend/app/web.py)，使用 `FRONTEND_DIST` 托管前端构建产物。`vite preview` 未配置 API 代理，不能直接替代上述完整启动方式。
 
-[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验。UAT 与 PRD 都用对应 SSH 凭据上传发布包：UAT 为 `wuzhiyuan@192.168.21.121:/software_team/app/academic-translate`，PRD 为 `webmaster@10.1.5.220:/home/webmaster/app/academic-translate`。目标机只解压本次构建、切换 `current` 并重启服务，不搬迁旧目录。健康检查失败时恢复上一版代码。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。服务模板见 [systemd 服务](deploy/academic-translate.service)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
+[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验。UAT 与 PRD 都用对应 SSH 凭据上传发布包：UAT 为 `wuzhiyuan@192.168.21.121:/software_team/app/academic-translate`，PRD 为 `webmaster@10.1.5.220:/home/webmaster/app/academic-translate`。目标机只解压本次构建、切换 `current` 并用 `service.sh` 拉起进程，不安装 systemd，也不做开机自启或启动后健康自检。进程没有启动时恢复上一版代码。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。进程控制见 [service.sh](scripts/service.sh)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
 
 #### Jenkins 首次发布准备
 
@@ -235,8 +235,8 @@ flowchart LR
 
 2. 管理员备份数据库和应用数据，暂停旧服务写入，核对 shared 中配置、证书、数据及绝对路径。处理旧 current 链接和 deploy.lock 的属主。不要将指向 /data/jenkins 的链接作为回滚版本。核对数据库版本兼容性后再切换。
 3. 在目标应用目录准备 releases、shared/{data,logs,fonts} 和 shared/backend.env，部署用户须可写目录并可读配置。限制应用目录权限为 0750，配置文件为 0600。禁止共享可写的应用根目录。
-4. 管理员按环境安装 deploy/academic-translate.service 和 deploy/academic-translate.sudoers。模板默认 UAT，PRD 将用户替换为 webmaster、根路径替换为 /home/webmaster/app，服务端口和反向代理上游由 9011 改为 9012。核对字体路径与端口，用 visudo -cf 校验 sudoers，配置文件由 root 持有，sudoers 权限 0440。执行 systemctl daemon-reload 和 systemctl enable academic-translate，首次发布由流水线启动。
-5. 先关闭 DEPLOY 验证构建。日常发布仅允许重启或停止该服务，不自动安装服务或搬迁数据。
+4. 确认目标机可用 nohup、setsid、flock 以及中文字体。UAT 监听 127.0.0.1:9011，PRD 监听 127.0.0.1:9012，Nginx 代理到对应端口。迁移前停用旧的 systemd 服务，避免争用端口。发布不会再安装或启用开机启动。
+5. 首次部署后，在应用根目录执行 `./service.sh status`、`./service.sh start`、`./service.sh stop` 或 `./service.sh restart`。使用部署用户操作，无需 sudo。进程信息保存在 shared/backend.pid，启动日志在 shared/logs/uvicorn.log。服务器重启或进程异常退出后需手动启动或重新发布。
 
 
 ### 环境准备
@@ -325,11 +325,11 @@ npm run dev
 | `UPLOAD_TRANSLATED_TO_OSS` | 代码默认 false；示例 true | 本地模式完整译文自动上传开关 |
 | `S3_ENDPOINT_URL`、`S3_ACCESS_KEY`、`S3_SECRET_KEY` | 空 | S3 兼容服务与服务端凭据；不填真实凭据到版本库 |
 | `S3_BUCKET`、`S3_REGION` | academic-translate-files / us-east-1 | 现有 bucket 与签名区域 |
-| `CJK_SANS_REGULAR/BOLD`、`CJK_SERIF_REGULAR/BOLD` | 由字体查找逻辑决定 | 指定中文字体文件；Linux systemd 模板使用 Noto CJK |
+| `CJK_SANS_REGULAR/BOLD`、`CJK_SERIF_REGULAR/BOLD` | 由字体查找逻辑决定 | 指定中文字体文件；Linux 使用 Noto CJK |
 | `FRONTEND_DIST` | 生产入口必须提供 | app.web 的前端构建目录 |
 | `BACKEND_LOG` | 由日志初始化逻辑决定 | 可指定运行日志文件 |
 
-配置从进程环境及当前工作目录的 `.env` 加载，生产使用 systemd `EnvironmentFile`；修改后重启后端。个人模型配置中的 `translation_mode=auto/text/vision` 是界面/API 字段，不是环境变量。复制示例会开启本地自动上传，但仍需填写 OSS 地址和凭据，开关本身不代表上传已成功。
+配置从进程环境及当前工作目录的 `.env` 加载，部署时 Uvicorn 读取 `shared/backend.env`；修改后重启后端。个人模型配置中的 `translation_mode=auto/text/vision` 是界面/API 字段，不是环境变量。复制示例会开启本地自动上传，但仍需填写 OSS 地址和凭据，开关本身不代表上传已成功。
 
 提高并发受模型服务限流、网络、内存和 PDF 排版速度影响，不保证等比例提速。
 
@@ -461,7 +461,7 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 
 ### 待确认事项
 
-- **部署状态**：Jenkins/systemd 文件说明仓库具备部署路径，不证明目标主机正在运行本次代码；需要核对部署版本、共享目录和服务状态。
+- **部署状态**：Jenkins/Shell 文件说明仓库具备部署路径，不证明目标主机正在运行本次代码；需要核对部署版本、共享目录和服务状态。
 - **OSS 连通性**：已有上传逻辑和测试不证明当前环境上传成功；需核对实际 endpoint/bucket、凭据注入、数据库归属记录、bucket 版本控制及网络访问。不要在 README 写入真实密钥。
 - **模型能力与凭据策略**：预设名称不证明服务支持视觉输入；需实测图片请求，并确认服务端共享预设是否符合产品的个人配置预期。
 - **恢复与运维目标**：并发用户数、文档规模、备份周期、恢复时间和存储保留期未形成可验证契约；不能据此承诺水平扩容或故障自动恢复。

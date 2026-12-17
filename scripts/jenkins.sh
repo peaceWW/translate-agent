@@ -12,7 +12,6 @@ PYTHON_BIN=python3.13
 APP_PORT=${APP_PORT:-9011}
 TARGET_HOST=${TARGET_HOST:-}
 APP_HOME="${APP_HOME:-${HOME}/academic-translate}"
-SERVICE=academic-translate
 log() { printf '[%s] %s\n' "$(date -Is)" "$*"; }
 on_target_host() {
     [[ "$(hostname -s)" == "$TARGET_HOST" ]] && return 0
@@ -89,9 +88,9 @@ check() {
     [[ "$APP_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( APP_PORT >= 1024 && APP_PORT <= 65535 )) || { log "APP_PORT 必须在 1024–65535 之间"; exit 1; }
     [[ "$APP_HOME" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { log '部署路径不得含空格或特殊字符'; exit 1; }
     local cmd
-    local -a required=("$PYTHON_BIN" tar curl flock sha256sum)
+    local -a required=("$PYTHON_BIN" tar flock sha256sum)
     if [[ ${RELEASE_ONLY:-false} == true ]]; then
-        required+=(systemctl sudo realpath cmp)
+        required+=(realpath cmp setsid nohup awk)
     else
         required+=(node npm git)
     fi
@@ -103,7 +102,7 @@ check() {
     fi
     "$PYTHON_BIN" -c 'import sys,venv; assert sys.version_info[:2] == (3,13), "需要 Python 3.13"'
     if [[ ${RELEASE_ONLY:-false} == true ]]; then
-        local path action
+        local path
         for path in "$APP_HOME" "$APP_HOME/releases" "$APP_HOME/shared" "$APP_HOME/shared"/{data,logs,fonts}; do
             [[ -d "$path" && -w "$path" && -x "$path" && "$(realpath -e "$path")" == "$path" ]] ||
                 { log "请先初始化目录并核对属主、权限和链接：$path"; exit 1; }
@@ -111,14 +110,6 @@ check() {
         [[ -r "$APP_HOME/shared/backend.env" ]] || { log "缺少可读的 shared/backend.env"; exit 1; }
         [[ ! -L "$APP_HOME/deploy.lock" && ( ! -e "$APP_HOME/deploy.lock" || -w "$APP_HOME/deploy.lock" ) ]] ||
             { log "deploy.lock 不可写或为链接"; exit 1; }
-        [[ "$(systemctl show "$SERVICE" -p User --value)" == "$(id -un)" &&
-           "$(systemctl show "$SERVICE" -p WorkingDirectory --value)" == "$APP_HOME/current/backend" &&
-           "$(systemctl show "$SERVICE" -p ExecStart --value)" == *"$APP_HOME/current/.venv/bin/python "*"--port $APP_PORT "* ]] ||
-            { log "请先核对预装服务的用户、工作目录、解释器和端口"; exit 1; }
-        for action in restart stop; do
-            sudo -n -l /usr/bin/systemctl "$action" "$SERVICE" >/dev/null ||
-                { log "缺少免密 systemctl $action $SERVICE 权限"; exit 1; }
-        done
     fi
     configure_fonts
     log '环境检查通过'
@@ -147,7 +138,7 @@ build() (
     (cd backend && "$python" -m unittest discover -s tests -v)
     (cd frontend && npm ci && npm run build)
     # Explicit allowlist: no API keys, source PDFs, runtime data or virtualenvs.
-    tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/scripts backend/requirements.txt frontend/dist scripts/jenkins.sh
+    tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/scripts backend/requirements.txt frontend/dist scripts/jenkins.sh scripts/service.sh
     (cd ci-output && sha256sum academic-translate.tar.gz > academic-translate.sha256)
     log '构建、测试、打包完成'
 )
@@ -204,7 +195,12 @@ deploy() {
     ln -s "$APP_HOME/shared/.venv" "$release/.venv"
     # Probe a real Chinese glyph using both configured fonts before switching.
     (cd "$release/backend" && DATA_DIR="$APP_HOME/shared/data" "$release/.venv/bin/python" -c 'from app.services.pdf_fonts import _measurement_font; assert all(_measurement_font(b,p).has_glyph(ord("中")) for p in ("yahei","simsun") for b in (False,True))')
-    if systemctl is-active --quiet "$SERVICE"; then
+    install -m 750 "$release/scripts/service.sh" "$APP_HOME/.service-$$"
+    mv -Tf "$APP_HOME/.service-$$" "$APP_HOME/service.sh"
+    control() { "$APP_HOME/service.sh" --locked "$1"; }
+    was_running=false
+    if control status; then
+        was_running=true
         if [[ -f "$APP_HOME/shared/data/documents.json" ]]; then
             cp "$APP_HOME/shared/data/documents.json" "$release/tasks.json"
         else
@@ -219,31 +215,26 @@ deploy() {
     rollback() {
         trap - ERR INT TERM
         if [[ "$(readlink "$APP_HOME/current" || true)" == "$release" ]]; then
+            control stop
             if [[ -n "$old" ]]; then
                 switch_to "$old"
-                sudo -n /usr/bin/systemctl restart "$SERVICE"
+                if "$was_running"; then control start; fi
                 log "已切回 $old，请检查服务健康状态"
             else
-                sudo -n /usr/bin/systemctl stop "$SERVICE"
                 unlink "$APP_HOME/current"
                 log "首次发布失败，已停止服务并撤下链接"
             fi
+        elif "$was_running"; then
+            control start
         fi
     }
     trap 'rc=$?; rollback; exit "$rc"' ERR
     trap 'rollback; exit 130' INT TERM
+    if "$was_running"; then control stop; fi
     switch_to "$release"
-    sudo -n /usr/bin/systemctl restart "$SERVICE"
-    healthy=false
-    for i in {1..30}; do
-        if curl -fsS --max-time 3 "http://127.0.0.1:$APP_PORT/api/health" > "$release/health.json" &&
-           curl -fsS --max-time 3 "http://127.0.0.1:$APP_PORT/" > "$release/index.html" &&
-           cmp -s "$release/index.html" "$release/frontend/dist/index.html"; then healthy=true; break; fi
-        sleep 2
-    done
-    [[ "$healthy" == true ]]
+    control start
     trap - ERR INT TERM
-    log "部署完成：HTTPS9010；后端回环端口$APP_PORT；日志：$APP_HOME/shared/logs/backend.log"
+    log "部署完成：后端回环端口$APP_PORT；日志：$APP_HOME/shared/logs/backend.log"
 }
 case "${1:-}" in
     check) check ;;
