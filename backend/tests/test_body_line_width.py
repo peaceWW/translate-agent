@@ -26,7 +26,7 @@ class BodyLineWidthTests(unittest.TestCase):
         self.assertLess(rect.x1, 280)
         self.assertEqual(rect.x0, 72)
 
-    def test_real_sentence_stays_on_one_line_with_one_point_body_reduction(self):
+    def test_real_sentence_stays_on_one_line_at_source_size(self):
         root = Path(__file__).resolve().parents[1]/'data/docs/cd3b03464363422487ee708f518fbdb8'
         if not (root/'source.pdf').exists():
             self.skipTest('Local PDF fixture is unavailable')
@@ -41,5 +41,5 @@ class BodyLineWidthTests(unittest.TestCase):
                 self.assertEqual(len(matching), 1)
                 self.assertIn('Virtuoso', ''.join(s['text'] for s in matching[0]['spans']))
                 self.assertIn('MXL', ''.join(s['text'] for s in matching[0]['spans']))
-                self.assertTrue(all(abs(s['size']-11) < .1 for s in matching[0]['spans']))
+                self.assertTrue(all(abs(s['size']-12) < .1 for s in matching[0]['spans']))
 

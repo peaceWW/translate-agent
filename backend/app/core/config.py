@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     semantic_concurrency: int = Field(default=4, ge=1, le=8)
     llm_queue_timeout_seconds: float = Field(default=60, gt=0)
     llm_concurrency: int = Field(default=6, ge=1, le=16)
+    # Local geometry and style rules suffice for routine pages.
+    layout_llm_enabled: bool = False
     # Send the rendered page image to the layout annotator. Text-only annotation
     # (bbox/font/bold/align payload) is ~2-3x faster; enable if ambiguous pages
     # need visual confirmation of hierarchy.

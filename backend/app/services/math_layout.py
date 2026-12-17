@@ -7,7 +7,7 @@ from threading import Lock
 import re
 import os
 import fitz
-from app.services.protection import QUANTITY_PATTERN
+from app.services.protection import QUANTITY_PATTERN, RASTER_QUANTITY
 
 _MATH = re.compile(r'\$\$(.+?)\$\$|\$(.+?)\$|\\\((.+?)\\\)', re.S)
 _ICON_MARK = re.compile(r'\[\[ICON:(\d+)\]\]')
@@ -330,6 +330,8 @@ def _prose(text, *, keep_breaks: bool = False, nowrap: bool = False):
     # Justification stretches ordinary spaces. A quantity is a single inline
     # unit with fixed nonbreaking spacing, never a number on one line and its
     # unit on another. Preserve whether the source used a separator at all.
+    text = RASTER_QUANTITY.sub(
+        lambda m: f'<span style="white-space:nowrap">{m[1]}&#160;[[ICON:{m[2]}]]{m[3]}</span>', text)
     text = QUANTITY_PATTERN.sub(
         lambda m: '<span style="white-space:nowrap">' +
         re.sub(r'[ \t\u00a0\u202f]+', '&#160;', m.group()) + '</span>', text)

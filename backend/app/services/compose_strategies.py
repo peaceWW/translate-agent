@@ -18,6 +18,7 @@ from collections import Counter
 from dataclasses import dataclass
 from html import escape
 import fitz
+from statistics import median
 import logging
 import re
 
@@ -68,7 +69,7 @@ def _parse_absorb_target(text: str) -> str | None:
 
 
 def _fit_toc_group_sizes(blocks, translations):
-    """Choose one tested size per measured directory style on the page."""
+    """Choose one size from row widths and heights per measured directory style on the page."""
     groups = {}
     for block in blocks:
         style = block.meta.get('style') or {}
@@ -85,26 +86,20 @@ def _fit_toc_group_sizes(blocks, translations):
         for block, _ in members:
             block.meta['style']['toc_right_edge'] = right_edge
         chosen = base
-        for scale in (1, .95, 11/12, .875, .85):
-            candidate = max(7, base * scale)
-            fits = True
-            for block, translated in members:
-                rect = fitz.Rect(block.bbox.x0, block.bbox.y0, block.bbox.x1, block.bbox.y1)
-                try:
-                    content = toc_content(translated.translated_text, block)
-                    with fitz.open() as trial:
-                        page = trial.new_page(width=float(block.meta.get('page_width') or 612),
-                                              height=float(block.meta.get('page_height') or 792))
-                        spare, _ = insert_toc(page, rect, content,
-                            css=base_text_css(candidate, line_height=1, bold=False, align='left', profile=profile),
-                            archive=merge_archives(profile=profile))
-                        if spare < 0:
-                            fits = False
-                except ValueError:
-                    fits = False
-            chosen = candidate
-            if fits:
-                break
+        for block, translated in members:
+            try:
+                rows = toc_content(translated.translated_text, block).rows
+            except ValueError:
+                continue  # Invalid entries are reported by the planner.
+            if not rows:
+                continue
+            width = right_edge - block.bbox.x0
+            number = max(measured_text_width(n, base, profile=profile) for _, n, _ in rows)
+            chosen = min(chosen, (block.bbox.y1 - block.bbox.y0) / len(rows))
+            for title, _, indent in rows:
+                required = measured_text_width(title, base, profile=profile) + number
+                chosen = min(chosen, base * (width - indent - 8) / required)
+        chosen = max(7, round(max(base * .85, chosen), 1))
         sizes.update({b.source_id: chosen for b, _ in members})
     return sizes
 
@@ -230,6 +225,17 @@ def _shrink_away_from_locks(rect: fitz.Rect, locks: list[fitz.Rect], original: f
             # Lock above → push y0 down.
             if lock.y1 - 1 > rect.y0 and lock.y1 <= original.y1 + 2:
                 rect.y0 = max(rect.y0, min(original.y0, lock.y1 + 1))
+            # Local artwork near a paragraph edge should cost a row, not a whole column.
+            if (original.height >= 40 and lock.width <= min(16, original.width * .1)
+                    and lock.height <= min(16, original.height * .25) and rect.intersects(lock)):
+                if lock.y0 - 1 >= original.y0 + .75 * original.height:
+                    rect.y1 = min(rect.y1, lock.y0 - 1)
+                    continue
+                if lock.y1 + 1 <= original.y0 + .25 * original.height:
+                    rect.y0 = max(rect.y0, lock.y1 + 1)
+                    continue
+                if max(lock.x0 - 1 - rect.x0, rect.x1 - lock.x1 - 1) < .8 * original.width:
+                    return False
             # Side overlap: shrink horizontally away from lock.
             inter = rect & lock
             if inter.get_area() >= _MIN_OVERLAP_AREA:
@@ -366,10 +372,57 @@ def _record_layout_decision(report: dict, entry: dict) -> None:
     )
 
 
-BODY_FONT_REDUCE_PT = 1.0
+def _layout_css(size, line_height, *, bold, align, profile, toc, terms, style):
+    css = base_text_css(size, line_height=line_height, bold=bold, align=align, profile=profile)
+    # Story and insert_htmlbox have different default body margins.
+    css += "body {margin:0}"
+    if toc:
+        css += TOC_CSS_RULES
+    elif terms:
+        css += TERMS_CSS_RULES
+        if style.get("key_width"):
+            css += f"td.terms-key{{width:{float(style['key_width']):.1f}pt}}"
+    return css
 
-def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_rects, hard_locks, soft_locks, page, unified_sizes, toc_sizes, control_maps, background_art, backgrounds, retain, contains_text):
-    """Plan and trial-fit one page. Does not redact, save files or call models."""
+
+def _probe_layout(page, rect, html, css, archive, prose, contains_text):
+    with fitz.open() as trial:
+        trial_page = trial.new_page(width=page.rect.width, height=page.rect.height)
+        spare, _ = _insert_layout_html(
+            trial_page, rect, html, css=css, scale_low=1.0, archive=archive,
+        )
+        if spare < 0:
+            return "overflow", spare
+        words = trial_page.get_text("words")
+        if any(w[0] < rect.x0 - .5 or w[2] > rect.x1 + .5 for w in words):
+            return "clip", spare
+        if not contains_text(prose, trial_page.get_text()):
+            return "missing", spare
+        return "ok", spare
+
+
+def _flow_metrics(html, css, archive, rect, source, lines, size):
+    """Measure natural flow once. Extra obstacle-free space is for overflow only."""
+    story = fitz.Story(html=html, user_css=css, archive=archive)
+    more, bounds = story.place(fitz.Rect(0, 0, rect.width, 100000))
+    natural = max(size, bounds[3] - bounds[1])
+    tops = sorted({round(r.y0, 1) for r in lines})
+    gaps = [b - a for a, b in zip(tops, tops[1:]) if size <= b - a <= 1.6 * size]
+    leading = median(gaps) / size if gaps else 1.2
+    target = min(source.height, rect.height)
+    # Single lines need no vertical justification. Keep leading within the
+    # source rhythm, with a 1em minimum to avoid colliding glyphs.
+    upper = min(1.5, leading * 1.2) if natural > size * 1.1 else 1.15
+    lh = min(upper, max(1.0, leading * .85, target / natural))
+    lh = min(lh, max(1.0, rect.height / natural))
+    if more or natural > rect.height:
+        # Conservative bounded adjustment for dense text, never search sizes.
+        size = max(7, size * max(.85, rect.height / natural))
+    return round(size, 1), int(lh * 100 + 1e-6) / 100
+
+
+def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_rects, hard_locks, soft_locks, page, unified_sizes, toc_sizes, control_maps, background_art, backgrounds, retain):
+    """Plan one page. Does not redact, save files or call models."""
     prepared = []
     absorb_redacts: dict[str, list[fitz.Rect]] = {}
     # Map primary -> absorbed layout blocks for FLOW bbox union.
@@ -483,10 +536,13 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
             reason = f'翻译未通过：{detail}，已保留原文' if detail else '没有有效译文，已保留原文'
         elif is_literal(block.text) and tb.translated_text.strip() == block.text.strip():
             continue  # Preserve command/path glyphs instead of re-typesetting them.
-        elif translation_issue(tb.source_text, tb.translated_text, tb.qa.get('target_lang', 'zh')):
-            reason = translation_issue(tb.source_text, tb.translated_text, tb.qa.get('target_lang', 'zh'))
         elif original_rect.is_empty or not page.rect.contains(original_rect):
             reason = '文字区域越界，已保留原文'
+        else:
+            # A cached translation must still match the newly parsed glyphs.
+            raster = block.meta.get('inline_signs') or any(i.get('parts') for i in block.meta.get('inline_icons', []))
+            reason = translation_issue(block.text if raster else tb.source_text,
+                                       tb.translated_text, tb.qa.get('target_lang', 'zh'))
         if reason:
             retain(report, block, reason)
             continue
@@ -572,13 +628,7 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
         if style_locked and style.get("font_size"):
             size = max(7.0, min(28.0, float(style["font_size"])))
         source_size = float(block.meta.get('source_font_size') or size)
-        if (
-            plan_preview.strategy_id == StrategyId.BODY_FLOW.value
-            and not plan_preview.toc
-            and not plan_preview.terms
-            and not chrome
-        ):
-            size = max(7.0, round(float(size) - BODY_FONT_REDUCE_PT, 1))
+        flow = plan_preview.strategy_id == StrategyId.BODY_FLOW.value and not chrome
         if plan_preview.toc and block.source_id in toc_sizes:
             size = toc_sizes[block.source_id]
         bold = sum(len(s.get('text','')) for s in local_spans if 'bold' in s.get('font','').lower()) > sum(len(s.get('text','')) for s in local_spans)*.5
@@ -715,59 +765,6 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
             entries = parse_terms_entries(text)
             if entries:
                 html = TermsContent(entries, float(style.get("key_width") or 48))
-        # ── Dynamic Scaling & Compression Algorithm ──
-        # When translated text is longer than the original, systematically
-        # try font-size reduction × line-height compression × scale_low
-        # combinations.  Accept the first that fits; only retain original
-        # text if even the most aggressive compression fails.
-        #
-        # Strategy priority (readability → space): original font/line-height
-        # first, then progressively smaller × tighter down to 0.62× / 1.00
-        # (absolute floor stays at min_font_size, default 7pt).
-        # TOC / terms / font-locked fragments: freeze size (only tighten line-height)
-        # so one paragraph cannot end up as two different faces.
-        # Headers shrink until the whole title stays on one line.
-        if keep_one_line:
-            _COMPRESSION_LEVELS = [
-                (1.00, 1.05, None),
-                (0.92, 1.00, None),
-                (0.85, 1.00, None),
-                (0.78, 1.00, None),
-                (0.70, 1.00, None),
-                (0.62, 1.00, None),
-            ]
-        elif toc:
-            _COMPRESSION_LEVELS = [(1.00, 1.00, None)]
-        elif terms or block.meta.get("font_locked"):
-            _COMPRESSION_LEVELS = [
-                (1.00, 1.15, None), (1.00, 1.10, None),
-                (1.00, 1.05, None), (1.00, 1.00, None),
-                (0.95, 1.00, None), (11/12, 1.00, None),
-                (0.875, 1.00, None), (0.85, 1.00, None),
-            ]
-        else:
-            _COMPRESSION_LEVELS = [
-                # (font_scale, line_height, scale_low_override)
-                (1.00, 1.15, None),   # original — best readability
-                (1.00, 1.10, None),   # compact line-height
-                (0.95, 1.10, None),   # −5% font
-                (0.95, 1.05, None),   # −5% font + tight lines
-                (0.90, 1.05, None),   # −10% font + tight lines
-                (0.90, 1.00, None),   # −10% font + min lines
-                (0.85, 1.00, None),
-                (0.78, 1.00, None),
-                (0.70, 1.00, None),
-                (0.62, 1.00, None),
-            ]
-        fitted = False
-        missing_glyphs = False
-        best_css = None
-        best_floor = None
-        best_font_scale = 1.0
-        best_lh = 1.15
-        best_adj_size = size
-        # TOC / terms / body prose: never center. Center only for true
-        # cover-style blocks (not plain paragraph strategy).
         if style_locked and style.get("align") in {"left", "center", "right", "justify"}:
             align = style["align"]
         elif keep_one_line and source_align in {'left', 'center', 'right'}:
@@ -775,7 +772,6 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
         elif toc or terms or plan.prefer_left:
             align = 'left'
         elif element == 'paragraph':
-            # 正文压缩适配：通栏正文一律两端对齐（视觉靠左），禁止居中。
             align = 'right' if source_align == 'right' else 'justify'
         elif source_align == 'center':
             align = 'center'
@@ -783,70 +779,13 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
             align = 'right'
         else:
             align = 'justify'
-        tried = []
         fit_archive = merge_archives(archive, profile=font_profile)
-        for font_scale, lh, sl_override in _COMPRESSION_LEVELS:
-            adj_size = max(float(style.get("min_font_size") or 7), size * font_scale)
-            floor = 1.0  # Explicit font steps only; no hidden renderer scaling.
-            css = base_text_css(
-                adj_size, line_height=lh, bold=bold, align=align, profile=font_profile,
-            )
-            if toc:
-                css += TOC_CSS_RULES
-            elif terms:
-                css += TERMS_CSS_RULES
-                if style.get("key_width"):
-                    css += f"td.terms-key{{width:{float(style['key_width']):.1f}pt}}"
-            with fitz.open() as trial:
-                trial_page = trial.new_page(width=page.rect.width, height=page.rect.height)
-                spare, scale = _insert_layout_html(
-                    trial_page, rect, html, css=css, scale_low=floor, archive=fit_archive,
-                )
-                if spare < 0:
-                    tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:溢出')
-                    continue  # still doesn't fit — try next level
-                words = trial_page.get_text('words')
-                if any(w[0] < rect.x0 - .5 or w[2] > rect.x1 + .5 for w in words):
-                    tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:水平裁切')
-                    continue
-                if not contains_text(prose, trial_page.get_text()):
-                    missing_glyphs = True
-                    tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:缺字')
-                    continue
-                fitted = True
-                best_css = css
-                best_floor = floor
-                best_font_scale = adj_size * scale / float(style.get('font_size') or size)
-                best_lh = lh
-                best_adj_size = adj_size * scale
-                tried.append(f'scale={font_scale:.2f}/lh={lh:.2f}:成功')
-                break
-        if not fitted:
-            reason = ('译文字形完整性检查未通过，已保留原文' if missing_glyphs else
-                      f'当前排版策略用尽（已试至 {adj_size:.2f}pt，可用 {rect.width:.1f}×{rect.height:.1f}pt），已保留原文')
-            _record_layout_decision(report, {
-                'page': block.page,
-                'source_id': block.source_id,
-                'block_type': block.type.value,
-                'element': element,
-                'text_preview': _preview_text(text),
-                'strategy': strategy,
-                'strategy_id': plan.strategy_id,
-                'layout_source': block.meta.get('layout_source'),
-                'align': align,
-                'font_size_src': source_size,
-                'font_size_used': best_adj_size,
-                'font_scale': best_font_scale,
-                'line_height': best_lh,
-                'bbox': (rect.x0, rect.y0, rect.x1, rect.y1),
-                'bbox_adjust': bbox_note,
-                'compress_tried': tried,
-                'min_font_size_tried': adj_size,
-                'font_profile': font_profile,
-                'result': f'保留原文:{reason}',
-            })
-            retain(report, block, reason)
-            continue
+        options = dict(bold=bold, align=align, profile=font_profile, toc=toc, terms=terms, style=style)
+        lh = 1.0
+        if flow and isinstance(html, str) and not keep_one_line:
+            size, lh = _flow_metrics(html, _layout_css(size, 1, **options), fit_archive,
+                                     rect, original_rect, line_rects, size)
+        css = _layout_css(size, lh, **options)
         _record_layout_decision(report, {
             'page': block.page,
             'source_id': block.source_id,
@@ -858,23 +797,13 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
             'layout_source': block.meta.get('layout_source'),
             'align': align,
             'font_size_src': source_size,
-            'font_size_used': best_adj_size,
-            'font_scale': best_font_scale,
-            'line_height': best_lh,
-            'bbox': (rect.x0, rect.y0, rect.x1, rect.y1),
+            'font_size_used': size,
+            'font_scale': size / source_size if source_size else 1,
+            'line_height': lh,
+            'bbox': tuple(rect),
             'bbox_adjust': bbox_note,
-            'compress_tried': tried,
-            'min_font_size_tried': adj_size,
             'font_profile': font_profile,
-            'result': '采用' if best_font_scale >= 0.999 and best_lh >= 1.14
-                      else f'压缩适配 font×{best_font_scale:.2f} lh={best_lh:.2f}',
+            'result': '待校验',
         })
-        css = best_css
-        floor = best_floor
-        if best_adj_size < source_size * .85:
-            report['style_warnings'].append({
-                'source_id': block.source_id, 'page': block.page,
-                'reason': '字号缩小超过 15%，需核对可读性',
-            })
-        prepared.append((block,rect,html,css,floor,line_rects,fit_archive,floating))
+        prepared.append((block, rect, html, css, 1.0, line_rects, fit_archive, floating, prose))
     return prepared, absorb_redacts

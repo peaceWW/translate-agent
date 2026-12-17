@@ -32,6 +32,13 @@ class PagePreparation:
         self.structured = structured
         self.page_repair = page_repair
 
+    async def _annotate(self, blocks, config, image_path):
+        return await self.layout_annotator.annotate_page(
+            blocks, config=config, use_llm=self.settings.layout_llm_enabled,
+            image_path=image_path if self.settings.layout_annotate_images else None,
+            only_uncertain=self.settings.layout_only_uncertain,
+        )
+
     def build(self, *, doc_id, meta, req, config, pdf_path, blocks, render_dir, scale, retry_cache, repair_context):
         use_vision = config.has_vision_model()
         _translate_sem = asyncio.Semaphore(max(6, self.settings.llm_concurrency))
@@ -100,11 +107,7 @@ class PagePreparation:
                                         image_path, scale=scale)
             emit("render_finish", page=page_number, skipped=not use_vision)
             rendered = perf_counter()
-            stats = await self.layout_annotator.annotate_page(
-                page_blocks, config=config, use_llm=True,
-                image_path=image_path if use_vision and self.settings.layout_annotate_images else None,
-                only_uncertain=self.settings.layout_only_uncertain,
-            )
+            stats = await self._annotate(page_blocks, config, image_path if use_vision else None)
             apply_terms(page_blocks, set(meta.selected_pages or range(1,meta.page_count+1)), meta.protected_terms)
             annotated = perf_counter()
             reusable = {}
@@ -181,12 +184,14 @@ class PagePreparation:
                 page_results.extend(cached_results)
 
             page_results = validate_page(page_blocks, page_results, req.target_lang)
+            validated = perf_counter()
             if not use_vision:
                 page_results = await _fallback_failed(page_blocks, page_results)
             failed = sum(
                 1 for tb in page_results
                 if tb.translated_text.startswith('[翻译失败:')
             )
+            fallback_done = perf_counter()
             if failed:
                 prev_blocks, next_blocks = await repair_context(page_number)
                 page_results, repaired = await self.page_repair.repair_page(
@@ -211,8 +216,11 @@ class PagePreparation:
             timings = dict(render=round(rendered-started, 3),
                            annotate=round(annotated-rendered, 3),
                            translate=round(perf_counter()-annotated, 3))
-            logger.info("page preparation doc=%s run=%s page=%s timings=%s", doc_id,
-                        meta.translation_run_id, page_number, timings)
+            logger.info("page preparation doc=%s run=%s page=%s model=%s layout_llm=%s "
+                        "timings=%s translation_and_validation=%.3f text_fallback=%.3f repair_and_finalize=%.3f",
+                        doc_id, meta.translation_run_id, page_number, config.model,
+                        self.settings.layout_llm_enabled, timings, validated - annotated,
+                        fallback_done - validated, perf_counter() - fallback_done)
             emit("page_validation", page=page_number, results=page_results, failed=failed, total=total)
             return PreparedPage(page_blocks, page_results, aggregate, stats, timings, total, failed)
 

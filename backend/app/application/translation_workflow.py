@@ -11,7 +11,6 @@ from app.models.schemas import (
     TranslatedBlock,
 )
 from app.services.blocking import run_blocking
-from app.services.page_pipeline import ordered_pages
 from app.services.pdf_composer import LAYOUT_VERSION
 from app.services.translation_trace import emit
 from pathlib import Path
@@ -109,11 +108,9 @@ class TranslationWorkflow:
 
         agent.lifecycle.transition(meta, "translating")
         selected_pages = tuple(meta.selected_pages or range(1, meta.page_count + 1))
-        async def prepare_selected(index):
-            return await prepare_page(selected_pages[index - 1])
 
         meta.current_page = selected_pages[0]
-        meta.message = "正在识别并翻译页面…"
+        meta.message = "正在按页翻译并计算字号…"
         await run_blocking(agent._save_index)
         # Per-page QA summaries: rechecking every accumulated block on each page
         # is O(pages × blocks); check once per changed page and fold instead.
@@ -123,105 +120,97 @@ class TranslationWorkflow:
             prior_blocks.setdefault(tb.page, []).append(tb)
         for page, items in prior_blocks.items():
             page_qa[page] = agent.qa.check(items, target_lang=req.target_lang)
-        async with ordered_pages(prepare_selected, len(selected_pages), agent.settings.page_concurrency, agent.settings.page_prefetch) as prepared:
-            async for selected_index, values in prepared:
-                page_number = selected_pages[selected_index - 1]
-                page_blocks, page_results = values.blocks, values.translations
-                counts, stats, timings = values.counters, values.annotations, values.timings
-                total, failed = values.total, values.failed
-                prepared_by_id = {b.source_id: b for b in page_blocks}
-                blocks = [prepared_by_id.get(b.source_id, b) for b in blocks]
-                if page_number not in meta.selected_pages:
-                    emit("page_preserved", page=page_number, translated=page_number in meta.translated_pages)
-                    if page_number not in meta.translated_pages:
-                        await run_blocking(agent.composer.copy_page, pdf_path,
-                                                agent.page_pdf_path(doc_id, page_number), page_number)
-                    continue
-                meta.current_page = page_number
-                for key, value in counts.items():
-                    if isinstance(value, (int, float)):
-                        aggregate[key] = aggregate.get(key, 0) + value
-                    else:
-                        aggregate[key] = value
-                annotate_stats['pages'] += 1
-                for key in ('candidates', 'llm', 'heuristic', 'failed'):
-                    annotate_stats[key] += stats.get(key, 0)
-                compose_started = perf_counter()
-                meta.progress = 5 + 90 * ((selected_index - 1) + .8) / len(selected_pages)
-                agent.lifecycle.transition(meta, "composing")
-                if failed:
-                    meta.message = (
-                        f"第 {page_number}/{meta.page_count} 页：已翻译 {total - failed}/{total} 段"
-                        f"（{failed} 段仍失败，将保留原文），正在校验并排版"
-                    )
+        for selected_index, page_number in enumerate(selected_pages, start=1):
+            values = await prepare_page(page_number)
+            page_blocks, page_results = values.blocks, values.translations
+            counts, stats, timings = values.counters, values.annotations, values.timings
+            total, failed = values.total, values.failed
+            prepared_by_id = {b.source_id: b for b in page_blocks}
+            blocks = [prepared_by_id.get(b.source_id, b) for b in blocks]
+            if page_number not in meta.selected_pages:
+                emit("page_preserved", page=page_number, translated=page_number in meta.translated_pages)
+                if page_number not in meta.translated_pages:
+                    await run_blocking(agent.composer.copy_page, pdf_path,
+                                            agent.page_pdf_path(doc_id, page_number), page_number)
+                continue
+            meta.current_page = page_number
+            for key, value in counts.items():
+                if isinstance(value, (int, float)):
+                    aggregate[key] = aggregate.get(key, 0) + value
                 else:
-                    meta.message = (
-                        f"第 {page_number}/{meta.page_count} 页：已翻译 {total}/{total} 段，"
-                        f"正在校验并排版（Anchor/Flow）"
-                    )
-                await run_blocking(agent._save_index)
-                report = {}
-                emit("compose_start", page=page_number, blocks=page_blocks, translations=page_results)
-                try:
-                    # Native PDF work must not block the event loop serving progress requests.
-                    await run_blocking(agent.composer.compose_page, pdf_path,
-                                            agent.page_pdf_path(doc_id, page_number), page_number,
-                                            page_blocks, page_results, report=report)
-                    # 排版穷尽的块先尝试无损精简译文再重排一次，而不是直接保留原文。
-                    report, page_results, condensed_count = await agent._condense_and_refit(
-                        doc_id, pdf_path, page_number, page_blocks, page_results, report,
-                        target_lang=req.target_lang, config=config)
-                    if condensed_count:
-                        aggregate.setdefault('layout_condensations', 0)
-                        aggregate['layout_condensations'] += condensed_count
-                    emit("compose_finish", page=page_number, report=report)
-                except ValueError as exc:
-                    # 单页排版/校验失败（如保护区像素差异超阈值）：跳过该页、保留
-                    # 原文或既有译文，记录日志并继续其余页，而不是中断整个任务。
-                    # CancelledError/ModelUnavailable 不是 ValueError，仍按原语义传播。
-                    timings['compose'] = round(perf_counter() - compose_started, 3)
-                    aggregate.setdefault('page_timings', []).append(dict(page=page_number, **timings))
-                    reason = str(exc) or '排版校验未通过'
-                    logger.error("page compose failed, skipping page doc=%s run=%s page=%s error=%s",
-                                 doc_id, meta.translation_run_id, page_number, reason)
-                    emit("page_skipped", page=page_number, error=reason)
-                    aggregate['page_failures'] = [entry for entry in aggregate['page_failures']
-                                                  if entry.get('page') != page_number]
-                    aggregate['page_failures'].append({'page': page_number, 'reason': reason})
-                    aggregate["details"] = [
-                        f"第 {entry['page']} 页：{entry['reason']}"
-                        for entry in aggregate["retained_blocks"]
-                    ]
-                    aggregate["details"].extend(
-                        f"第 {entry['page']} 页：{entry['reason']}（整页排版失败，该页保留原文或既有译文）"
-                        for entry in aggregate["page_failures"]
-                    )
-                    aggregate["status"] = "needs_review"
-                    result.layout_report = dict(aggregate)
-                    meta.progress = 5 + 90 * selected_index / len(selected_pages)
-                    meta.message = (f"第 {page_number} 页排版校验未通过已跳过，"
-                                    f"已完成 {selected_index}/{len(selected_pages)} 个所选页")
-                    result.status = "translating"
-                    result.progress = meta.progress
-                    result.message = meta.message
-                    await agent._save_result_async(result)
-                    await run_blocking(agent._save_index)
-                    await asyncio.sleep(0)
-                    continue
-                merge_page_report(aggregate=aggregate, page_report_keys=page_report_keys,
-                    page_number=page_number, selected_index=selected_index, timings=timings,
-                    compose_started=compose_started, report=report, result=result,
-                    page_results=page_results, page_qa=page_qa, qa=agent.qa, target_lang=req.target_lang)
+                    aggregate[key] = value
+            annotate_stats['pages'] += 1
+            for key in ('candidates', 'llm', 'heuristic', 'failed'):
+                annotate_stats[key] += stats.get(key, 0)
+            compose_started = perf_counter()
+            meta.progress = 5 + 90 * ((selected_index - 1) + .8) / len(selected_pages)
+            agent.lifecycle.transition(meta, "composing")
+            if failed:
+                meta.message = (
+                    f"第 {page_number}/{meta.page_count} 页：已翻译 {total - failed}/{total} 段"
+                    f"（{failed} 段仍失败，将保留原文），正在校验并排版"
+                )
+            else:
+                meta.message = (
+                    f"第 {page_number}/{meta.page_count} 页：已翻译 {total}/{total} 段，"
+                    f"正在按译文计算字号并排版"
+                )
+            await run_blocking(agent._save_index)
+            report = {}
+            emit("compose_start", page=page_number, blocks=page_blocks, translations=page_results)
+            try:
+                # Native PDF work must not block the event loop serving progress requests.
+                await run_blocking(agent.composer.compose_page, pdf_path,
+                                        agent.page_pdf_path(doc_id, page_number), page_number,
+                                        page_blocks, page_results, report=report)
+                emit("compose_finish", page=page_number, report=report)
+            except ValueError as exc:
+                # 单页排版/校验失败（如保护区像素差异超阈值）：跳过该页、保留
+                # 原文或既有译文，记录日志并继续其余页，而不是中断整个任务。
+                # CancelledError/ModelUnavailable 不是 ValueError，仍按原语义传播。
+                timings['compose'] = round(perf_counter() - compose_started, 3)
+                aggregate.setdefault('page_timings', []).append(dict(page=page_number, **timings))
+                reason = str(exc) or '排版校验未通过'
+                logger.error("page compose failed, skipping page doc=%s run=%s page=%s error=%s",
+                             doc_id, meta.translation_run_id, page_number, reason)
+                emit("page_skipped", page=page_number, error=reason)
+                aggregate['page_failures'] = [entry for entry in aggregate['page_failures']
+                                              if entry.get('page') != page_number]
+                aggregate['page_failures'].append({'page': page_number, 'reason': reason})
+                aggregate["details"] = [
+                    f"第 {entry['page']} 页：{entry['reason']}"
+                    for entry in aggregate["retained_blocks"]
+                ]
+                aggregate["details"].extend(
+                    f"第 {entry['page']} 页：{entry['reason']}（整页排版失败，该页保留原文或既有译文）"
+                    for entry in aggregate["page_failures"]
+                )
+                aggregate["status"] = "needs_review"
+                result.layout_report = dict(aggregate)
                 meta.progress = 5 + 90 * selected_index / len(selected_pages)
-                meta.message = f"已完成 {selected_index}/{len(selected_pages)} 个所选页，可查看已完成页面"
+                meta.message = (f"第 {page_number} 页排版校验未通过已跳过，"
+                                f"已完成 {selected_index}/{len(selected_pages)} 个所选页")
                 result.status = "translating"
                 result.progress = meta.progress
                 result.message = meta.message
-                await agent.pages.commit_page(result, meta, page_number=page_number,
-                    next_page=selected_pages[selected_index] if selected_index < len(selected_pages) else None,
-                    layout=[b for b in blocks if b.page <= page_number
-                            or (b.page in meta.translated_pages and b.page not in selected_pages)])
+                await agent._save_result_async(result)
+                await run_blocking(agent._save_index)
                 await asyncio.sleep(0)
+                continue
+            merge_page_report(aggregate=aggregate, page_report_keys=page_report_keys,
+                page_number=page_number, selected_index=selected_index, timings=timings,
+                compose_started=compose_started, report=report, result=result,
+                page_results=page_results, page_qa=page_qa, qa=agent.qa, target_lang=req.target_lang)
+            meta.progress = 5 + 90 * selected_index / len(selected_pages)
+            meta.message = f"已完成 {selected_index}/{len(selected_pages)} 个所选页，可查看已完成页面"
+            result.status = "translating"
+            result.progress = meta.progress
+            result.message = meta.message
+            await agent.pages.commit_page(result, meta, page_number=page_number,
+                next_page=selected_pages[selected_index] if selected_index < len(selected_pages) else None,
+                layout=[b for b in blocks if b.page <= page_number
+                        or (b.page in meta.translated_pages and b.page not in selected_pages)])
+            await asyncio.sleep(0)
 
         agent.lifecycle.transition(meta, "composing")
         meta.current_page = None

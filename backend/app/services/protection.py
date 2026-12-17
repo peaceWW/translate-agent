@@ -10,6 +10,10 @@ QUANTITY_PATTERN = re.compile(
     r'(?<![A-Za-z0-9_.])(?:[+−-]?\d+(?:\.\d+)?(?:[eE][+−-]?\d+)?'
     r'(?:[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+|\^[+−-]?\d+)?)'
     r'[ \t\u00a0\u202f]*' + UNIT + r'(?![A-Za-z0-9])')
+# A unit prefix may be an embedded image, e.g. the micro sign in 1.49 µm.
+RASTER_QUANTITY = re.compile(
+    r'(?<![0-9.])([+−-]?\d+(?:\.\d+)?)[ \t\u00a0\u202f]*'
+    r'\[\[ICON:(\d+)\]\][ \t\u00a0\u202f]*(Hz|[mAsVWFH])(?![A-Za-z])')
 SCIENTIFIC_SYMBOL_PATTERN = re.compile(
     r'[α-ωΑ-ΩµμΩÅℏℓ±∓≤≥≠≈≃≅≡≜∞∝∂∇∑∏∫√×⋅·−′″°→←↔⇒⇔∈∉⊂⊆⊃⊇∅∩∪'
     r'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]')

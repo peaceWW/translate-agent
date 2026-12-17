@@ -182,6 +182,23 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(health['circuit']['open'])
         self.assertEqual(health['circuit']['consecutive_failures'], 0)
 
+    async def test_page_layout_is_local_unless_explicitly_enabled(self):
+        from app.application.page_preparation import PagePreparation
+        llm = SimpleNamespace(chat=AsyncMock(return_value='{"annotations":[]}'))
+        prep = PagePreparation(settings=Settings(_env_file=None), layout_annotator=LayoutAnnotator(llm),
+                               renderer=None, translator=None, vision=None, structured=None, page_repair=None)
+        heading = LayoutBlock(source_id='heading', page=1, type=BlockType.SECTION,
+                              text='Receiver architecture', bbox=BBox(x0=40, y0=30, x1=310, y1=52),
+                              meta=dict(source_font_size=14, font_size_hint=14, bold=True))
+        local = heading.model_copy(deep=True)
+        stats = await prep._annotate([local], LLMConfig(), None)
+        self.assertEqual(stats['heuristic'], 1)
+        self.assertTrue(local.meta['style']['locked'])
+        llm.chat.assert_not_awaited()
+        prep.settings.layout_llm_enabled = True
+        await prep._annotate([heading], LLMConfig(), None)
+        llm.chat.assert_awaited_once()
+
     async def test_plain_prose_skips_style_model_but_heading_does_not(self):
         llm = SimpleNamespace(chat=AsyncMock(return_value='{"annotations":[]}'))
         annotator = LayoutAnnotator(llm)

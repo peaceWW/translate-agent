@@ -149,7 +149,7 @@ class CoverageTests(unittest.TestCase):
                 self.assertNotIn('[[ICON:', page.get_text())
                 action = next(s for s in spans if '操作' in s['text'] and '10' in s['text'])
                 self.assertEqual(action['color'] & 0xffffff, 0xff0000)
-                self.assertAlmostEqual(action['size'], 11, delta=.05)
+                self.assertAlmostEqual(action['size'], 12, delta=.05)
                 icons = [i for i in page.get_image_info() if 360 < i['bbox'][1] < 410 and i['bbox'][2]-i['bbox'][0] < 40]
                 # The source image object is retained under a white mask; only the
                 # relocated icon is visible. Never delete shared PDF image objects.

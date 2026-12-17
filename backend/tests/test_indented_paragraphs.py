@@ -78,8 +78,8 @@ class IndentedParagraphTests(unittest.TestCase):
                 a = next(s for s in spans if s['text'].startswith('为了'))
                 b = next(s for s in spans if s['text'].startswith('图'))
                 self.assertGreater(b['bbox'][1], a['bbox'][3] + 20)
-                self.assertAlmostEqual(a['bbox'][0], first.bbox.x0 + first.meta['first_line_indent'] + 1, delta=1)
-                self.assertAlmostEqual(b['bbox'][0], second.bbox.x0 + second.meta['first_line_indent'] + 1, delta=1)
+                self.assertAlmostEqual(a['bbox'][0], first.bbox.x0 + first.meta['first_line_indent'], delta=.5)
+                self.assertAlmostEqual(b['bbox'][0], second.bbox.x0 + second.meta['first_line_indent'], delta=.5)
 
 
 if __name__ == '__main__':

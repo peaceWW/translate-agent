@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import fitz  # PyMuPDF
 
+from app.services.inline_glyphs import join_inline_glyphs, bind_inline_glyphs, restore_drop_caps
 from app.services.pdf_runtime import serialized_pdf
 from app.models.schemas import BBox, BlockType, LayoutBlock
 from app.services.protection import looks_like_formula, should_translate, SCIENTIFIC_SYMBOL_PATTERN
@@ -191,9 +192,15 @@ class PDFParserService:
             image_rects = [r for r in image_rects if r not in backgrounds]
             vector_rects = visible_vector_regions(page)
 
-            # Extract images first
+            if not page.rotation:
+                restore_drop_caps(page_dict["blocks"])
+            claimed = join_inline_glyphs(page, page_dict['blocks'], image_rects, asset_dir)
+            extracted = set()
             for img_i, img in enumerate(page.get_images(full=True)):
                 xref = img[0]
+                if xref in extracted:
+                    continue
+                extracted.add(xref)
                 try:
                     pix = fitz.Pixmap(doc, xref)
                     if pix.n >= 5:
@@ -201,13 +208,13 @@ class PDFParserService:
                     img_name = f"p{page_index + 1}_img{img_i + 1}.png"
                     img_path = asset_dir / img_name
                     pix.save(str(img_path))
-                    # Approximate bbox via image rects if available
-                    rects = page.get_image_rects(xref)
-                    if rects:
-                        r = rects[0]
+                    for occurrence, r in enumerate(page.get_image_rects(xref)):
+                        if tuple(r) in claimed:
+                            continue
+                        suffix = f"_{occurrence}" if occurrence else ""
                         blocks.append(
                             LayoutBlock(
-                                source_id=f"fig_{page_index + 1}_{img_i + 1}",
+                                source_id=f"fig_{page_index + 1}_{img_i + 1}{suffix}",
                                 page=page_index + 1,
                                 type=BlockType.FIGURE,
                                 bbox=BBox(x0=r.x0, y0=r.y0, x1=r.x1, y1=r.y1),
@@ -222,7 +229,8 @@ class PDFParserService:
 
             raw_blocks = segment_text_blocks(
                 page_dict.get("blocks", []),
-                obstacles=page_separators(page) if self.region_rules.enabled else (),
+                obstacles=[r for r in page_separators(page) if tuple(r) not in claimed]
+                if self.region_rules.enabled else (),
                 rules=self.region_rules,
             )
             for bi, raw in enumerate(raw_blocks):
@@ -249,6 +257,7 @@ class PDFParserService:
                 para_groups = separated
 
                 for part_i, group in enumerate(para_groups):
+                    glyphs = bind_inline_glyphs(group)
                     lines = [r["text"] for r in group]
                     text = "\n".join(lines).strip()
                     if not text:
@@ -376,6 +385,7 @@ class PDFParserService:
                                 "paragraph_part": part_i + 1 if len(para_groups) > 1 else None,
                                 "paragraph_of": len(para_groups) if len(para_groups) > 1 else None,
                                 "paragraph_break_before": group[0].get('paragraph_break_before'),
+                                **glyphs,
                                 "first_line_indent": max(0.0, float(group[0]['bbox'][0]) - bbox[0]),
                                 **({
                                     "region_id": f"p{page_index + 1}_{raw['region_id']}",
