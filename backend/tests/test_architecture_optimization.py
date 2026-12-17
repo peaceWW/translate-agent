@@ -225,7 +225,7 @@ class DocumentOptimizationTests(unittest.IsolatedAsyncioTestCase):
         lazy = LazyService(lambda: DocumentAgent(settings=self.settings, load=False))
         with patch.object(main, 'settings', self.settings), \
              patch.object(main.documents, 'document_agent', lazy), \
-             patch('app.services.accounts.reset_all_model_configs'):
+             patch('app.services.accounts.global_model_config'):
             for _ in range(2):
                 async with main.lifespan(main.app):
                     self.assertIs(main.app.state.document_agent, lazy.resolve())

@@ -31,7 +31,7 @@ def reset(db_engine, settings, backup, expected_database, apply=False):
         raise ValueError('Target database does not match --expect-database')
     # Refuse a shared/foreign schema instead of attempting broad table deletion.
     actual_tables = set(inspect(db_engine).get_table_names())
-    allowed = set(TABLES) | {'schema_versions'}
+    allowed = set(TABLES) | {'schema_versions', 'global_model_config'}
     if actual_tables - allowed:
         raise ValueError('Database contains foreign tables; reset refused')
     if any(path.is_symlink() for path in root.rglob('*')):

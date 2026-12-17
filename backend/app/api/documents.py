@@ -20,7 +20,7 @@ from app.services.pdf_composer import LAYOUT_VERSION
 from app.models.schemas import ChatRequest, TranslateRequest
 
 from app.api.auth import document_access, current_user, require_owner
-from app.services.accounts import engine, user_config, term_snapshot
+from app.services.accounts import engine, global_model_config, term_snapshot
 from app.services.account_repository import AccountRepository
 router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(document_access)])
 
@@ -84,7 +84,7 @@ async def translate_document(doc_id: str, req: TranslateRequest, request: Reques
     if meta.status in RUNNING:
         raise HTTPException(409, "该文档正在翻译，请等待完成")
     user_id = current_user(request)['id']
-    config = (await run_blocking(user_config, user_id)).model_copy(deep=True)
+    config = (await run_blocking(global_model_config)).model_copy(deep=True)
     config.protected_terms = await run_blocking(term_snapshot, user_id)
 
     try:
@@ -183,7 +183,7 @@ async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody, 
         source_lang=body.source_lang,
         target_lang=body.target_lang,
         manual_text=body.manual_text,
-        config=await run_blocking(user_config, current_user(request)["id"]),
+        config=await run_blocking(global_model_config),
     )
     if not tb:
         raise HTTPException(404, "块不存在或尚未翻译")
@@ -195,7 +195,7 @@ async def chat(req: ChatRequest, request: Request):
     await run_blocking(require_owner, current_user(request)['id'], req.doc_id)
     if not document_agent.get_meta(req.doc_id):
         raise HTTPException(404, "文档不存在")
-    return await document_agent.chat(req, config=await run_blocking(user_config, current_user(request)["id"]))
+    return await document_agent.chat(req, config=await run_blocking(global_model_config))
 
 
 @router.post("/{doc_id}/rebuild-layout")

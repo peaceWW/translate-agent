@@ -40,13 +40,6 @@ class Settings(BaseSettings):
     port: int = 9010
     data_dir: Path = Path("./data")
 
-    deepseek_api_key: str = "sk-08d6edbd8917497bb470a914c35f80a8"
-
-    llm_provider: str = "deepseek"
-    llm_api_key: str = ""
-    llm_base_url: str = "https://api.deepseek.com/v1"
-    llm_model: str = "deepseek-flash"
-    llm_max_tokens: int = 16384
     # Throughput budget: page preparation is LLM-bound, so page/LLM concurrency
     # dominate wall time. Measured runs saturated at ~2 in-flight requests with
     # the old defaults (page 2 / llm 3); 4 pages × ~2 serial calls each keeps
@@ -94,11 +87,6 @@ class Settings(BaseSettings):
     @property
     def outputs_dir(self) -> Path:
         return self.data_dir / "outputs"
-
-    @property
-    def config_path(self) -> Path:
-        return self.data_dir / "llm_config.json"
-
 
 def portal_login_url(settings):
     # Deployment-controlled origin allowlist. Request parameters never select the destination.

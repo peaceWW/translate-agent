@@ -1,11 +1,9 @@
-import json
-import tempfile
 import unittest
-from pathlib import Path
-
+from unittest.mock import patch
+from sqlalchemy import create_engine
 from app.api.llm import mask_config
-from app.core.config import Settings
-from app.models.schemas import LLMConfig
+from app.services.database import metadata, global_config
+from app.services.schema_migrations import upgrade, initialize_global_config
 from app.services.llm import LLMService
 
 
@@ -58,17 +56,6 @@ class DeepseekConfigTests(unittest.TestCase):
         cfg = self.service.load_config()
         self.assertEqual(cfg.model, "deepseek-flash")
         self.assertEqual(cfg.api_key, "test-fixed-key")
-
-    def test_preset_follows_environment_settings(self):
-        self.service.settings = Settings(_env_file=None, deepseek_api_key="test-fixed-key",
-                                         llm_base_url="http://192.168.21.199:8008/v1",
-                                         llm_model="DeepSeek-V4.1-Flash-1017", llm_api_key="local")
-        cfg = self.service.normalize_config(LLMConfig(provider="custom", model="tampered",
-                                         base_url="https://example.org", api_key="tampered"))
-        for prefix in ("", "translation_", "vision_"):
-            self.assertEqual(getattr(cfg, prefix + "model"), "DeepSeek-V4.1-Flash-1017")
-            self.assertEqual(getattr(cfg, prefix + "base_url"), "http://192.168.21.199:8008/v1")
-            self.assertEqual(getattr(cfg, prefix + "api_key"), "local")
 
     def test_all_api_keys_are_masked(self):
         cfg = self.service.deepseek_config()

@@ -3,7 +3,7 @@ from sqlalchemy import MetaData, Table, Column, Integer, String, select, inspect
 
 versions = Table('schema_versions', MetaData(), Column('version', Integer, primary_key=True),
                  Column('description', String(200), nullable=False))
-LATEST_VERSION = 3
+LATEST_VERSION = 4
 
 
 def upgrade(engine, metadata):
@@ -35,3 +35,18 @@ def upgrade(engine, metadata):
         metadata.tables['oidc_logout_transactions'].create(engine, checkfirst=True)
         with engine.begin() as db:
             db.execute(versions.insert().values(version=3, description='Browser-bound single-use OIDC logout transactions'))
+
+    if 4 not in applied:
+        initialize_global_config(engine, metadata)
+        with engine.begin() as db:
+            db.execute(versions.insert().values(version=4, description='Shared model configuration'))
+
+
+def initialize_global_config(engine, metadata):
+    # Can be staged before deployment while v3 workers still use the previous schema.
+    from app.models.schemas import LLMConfig
+    table = metadata.tables['global_model_config']
+    table.create(engine, checkfirst=True)
+    with engine.begin() as db:
+        if db.execute(select(table.c.id).where(table.c.id == 1)).first() is None:
+            db.execute(table.insert().values(id=1, value=LLMConfig().model_dump_json()))

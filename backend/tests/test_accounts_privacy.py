@@ -22,7 +22,8 @@ class PrivacyTests(unittest.TestCase):
         self.addCleanup(self.mode.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.db = create_engine('sqlite:///'+str(Path(self.tmp.name)/'auth.db'))
-        accounts.metadata.create_all(self.db)
+        from app.services.schema_migrations import upgrade
+        upgrade(self.db, accounts.metadata)
         self.patcher = patch('app.services.accounts.engine', return_value=self.db)
         self.patcher.start()
         self.document_engine = patch('app.api.documents.engine', return_value=self.db)
@@ -79,9 +80,9 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(self.a.post('/api/auth/login',json={'username':'alice','password':'wrong-password'}).status_code,401)
         self.assertEqual(self.a.post('/api/auth/login',json={'username':'alice','password':'testing-secret-123'}).status_code,200)
 
-    def test_personal_model_keys_and_password_not_plaintext(self):
-        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,200)
-        self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'****')
+    def test_rejected_personal_keys_and_password_not_plaintext(self):
+        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,405)
+        self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'')
         self.assertNotIn('private-a-secret',self.b.get('/api/llm/config/raw').text)
         with self.db.connect() as db:
             self.assertNotIn('testing-secret',db.execute(select(accounts.users.c.password)).scalar())
@@ -110,7 +111,7 @@ class PrivacyTests(unittest.TestCase):
 
     def test_all_accounts_reset_including_missing_corrupt_and_custom_configs(self):
         import json
-        defaults = Settings(_env_file=None, deepseek_api_key='test-fixed-key')
+        defaults = Settings(deepseek_api_key='test-fixed-key')
         with self.db.connect() as db:
             user_ids = list(db.execute(select(accounts.users.c.id)).scalars())
         with self.db.begin() as db:
@@ -137,7 +138,7 @@ class PrivacyTests(unittest.TestCase):
                 self.assertEqual(client.get('/api/llm/config').json()['model'], 'deepseek-flash')
 
     def test_new_account_and_preset_restore_use_deepseek_for_all_roles(self):
-        defaults = Settings(_env_file=None, deepseek_api_key='test-deepseek-fixed')
+        defaults = Settings(deepseek_api_key='test-deepseek-fixed')
         with patch('app.services.llm.get_settings', return_value=defaults), \
              patch('app.api.llm.service.settings', defaults):
             response = self.a.get('/api/llm/config')

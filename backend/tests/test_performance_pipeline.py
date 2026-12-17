@@ -120,12 +120,12 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         llm = LLMService()
         llm.settings = Settings(llm_probe_timeout_seconds=.2, llm_health_ttl_seconds=60,
                                 llm_health_failure_ttl_seconds=.5)
-        cfg = llm.deepseek_config()
+        cfg = llm.load_config()
         calls = []
         async def failing(**kwargs):
             calls.append(1)
             raise RuntimeError('503 Service is too busy')
-        llm._clients[(cfg.api_key, cfg.base_url)] = SimpleNamespace(
+        llm._clients[(cfg.api_key or "EMPTY", cfg.base_url)] = SimpleNamespace(
             chat=SimpleNamespace(completions=SimpleNamespace(create=failing)))
         health = await llm.availability()
         self.assertFalse(health['ok'])
@@ -137,7 +137,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ModelUnavailable):
             await llm.ensure_available()
         # After the TTL a probe goes through; success clears the failure count.
-        llm._clients[(cfg.api_key, cfg.base_url)] = SimpleNamespace(
+        llm._clients[(cfg.api_key or "EMPTY", cfg.base_url)] = SimpleNamespace(
             chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value='ok'))))
         await asyncio.sleep(.55)
         health = await llm.availability()
@@ -174,7 +174,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         # The breaker already knows: no extra endpoint probe was made.
         self.assertEqual(len(calls), 2)
         # Half-open: once the cooldown lapses, a probe may recover the circuit.
-        llm._clients[(llm.deepseek_config().api_key, llm.deepseek_config().base_url)] = \
+        llm._clients[(llm.load_config().api_key or "EMPTY", llm.load_config().base_url)] = \
             SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value='ok'))))
         await asyncio.sleep(.15)
         health = await llm.availability()

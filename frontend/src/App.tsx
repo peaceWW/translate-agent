@@ -8,8 +8,8 @@ import { useAccount } from './Auth'
 const navItems = [
   { to: '/translate', label: '翻译列表' },
   { to: '/history', label: '历史记录' },
-  { to: '/terms', label: '我的术语库' },
-  { to: '/models', label: '模型配置' },
+  { to: '/terms', label: '我的术语库' }
+  // { to: '/models', label: '模型配置' },
 ]
 
 function useModelHealth() {

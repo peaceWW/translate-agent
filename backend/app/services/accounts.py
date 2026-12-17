@@ -1,7 +1,7 @@
 """Compatibility facade for account persistence; HTTP authentication lives in api.auth."""
 import hashlib
 import secrets
-from app.services.database import engine, metadata, users, sessions, owned, terms, configs, attempts, files
+from app.services.database import engine, metadata, users, sessions, owned, terms, attempts, files
 from app.services.account_repository import AccountRepository
 
 
@@ -23,25 +23,13 @@ def term_snapshot(user_id):
     return repository().term_snapshot(user_id)
 
 
-def default_user_config():
-    from app.services.llm import LLMService
-    return LLMService().deepseek_config()
-
-
-def user_config(user_id):
+def global_model_config():
     from app.models.schemas import LLMConfig
-    value = repository().get_or_create_model_config(user_id, lambda: default_user_config().model_dump_json())
-    from app.services.llm import LLMService
-    cfg = LLMService().normalize_config(LLMConfig.model_validate_json(value))
-    if cfg.model_dump_json() != value:
-        repository().save_model_config(user_id, cfg.model_dump_json())
+    cfg = LLMConfig.model_validate_json(repository().model_config())
+    if not {'model', 'base_url'} <= cfg.model_fields_set or not cfg.model.strip() or not cfg.base_url.strip():
+        raise ValueError('Missing global model or endpoint')
+    for prefix in ('translation_', 'vision_'):
+        for field in ('model', 'base_url', 'api_key'):
+            setattr(cfg, prefix + field, getattr(cfg, field))
+    cfg.protected_terms = []
     return cfg
-
-
-def save_user_config(user_id, cfg):
-    from app.services.llm import LLMService
-    repository().save_model_config(user_id, LLMService().normalize_config(cfg).model_dump_json())
-
-
-def reset_all_model_configs():
-    return repository().reset_all_model_configs(default_user_config().model_dump_json())
