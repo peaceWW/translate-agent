@@ -106,7 +106,7 @@ s3:
   endpoint_url: http://192.168.21.121:8333
 
   # 存储桶名称。
-  bucket: academic-translate-files
+  bucket: uat-academic-translate-files
 
   # 签名区域。多数兼容服务可保持 us-east-1。
   region: us-east-1

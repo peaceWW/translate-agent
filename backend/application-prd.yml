@@ -96,7 +96,7 @@ oidc:
 # 使用 MySQL 时请对密码做 URL 编码，例如 @ 写成 %40。
 # -----------------------------------------------------------------------------
 database:
-  url: ""
+  url: mysql+pymysql://root:Pass%401234@10.1.5.220:3306/academic_translate?charset=utf8mb4
 
 # -----------------------------------------------------------------------------
 # 六、对象存储
@@ -104,10 +104,10 @@ database:
 # -----------------------------------------------------------------------------
 s3:
   # S3 兼容服务地址。请填写 PRD 环境实际地址。
-  endpoint_url: ""
+  endpoint_url: http://192.168.21.121:8333
 
   # 存储桶名称。
-  bucket: academic-translate-files
+  bucket: prd-academic-translate-files
 
   # 签名区域。多数兼容服务可保持 us-east-1。
   region: us-east-1
