@@ -80,10 +80,10 @@ oidc:
   session_seconds: 300
 
   # 受信任的门户 HTTPS 源，只能写协议+主机+端口，不能带路径。
-  portal_allowed_origin: https://192.168.21.121:5050
+  portal_allowed_origin: https://10.1.5.220:5050
 
   # 统一退出后的门户登录页。必须与 portal_allowed_origin 同源，且路径为 /signin?reauth=1。
-  portal_login_url: ""
+  portal_login_url: "https://10.1.5.220:5050/signin?reauth=1"
 
   # 访问 Keycloak 或内部 HTTPS 服务时使用的 CA 包路径。
   # 应同时包含公共根证书和公司 CA，不要关闭 TLS 校验。

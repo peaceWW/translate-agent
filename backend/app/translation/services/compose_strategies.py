@@ -27,6 +27,11 @@ _ABSORB_RE = re.compile(r"^\[MERGED_INTO:(.+?)\]$")
 _MIN_OVERLAP_AREA = 5.0
 _OVERLAP_RATIO_INITIAL = 0.10
 _OVERLAP_RATIO_PREPARED = 0.15
+# Noto CJK extraction maps consecutive em dashes to a single two-/three-em dash.
+_GLYPH_EQUIVALENTS = (
+    ("\u2e3b", "\u2014\u2014\u2014"),
+    ("\u2e3a", "\u2014\u2014"),
+)
 
 @dataclass(frozen=True)
 class TermsContent:
@@ -385,6 +390,14 @@ def _layout_css(size, line_height, *, bold, align, profile, toc, terms, style):
     return css
 
 
+def _canonical_glyph_text(text: str) -> str:
+    """Normalize extractor ligatures so equivalent dashes count as the same glyphs."""
+    value = text or ""
+    for source, target in _GLYPH_EQUIVALENTS:
+        value = value.replace(source, target)
+    return value
+
+
 def _probe_layout(page, rect, html, css, archive, prose, contains_text):
     with fitz.open() as trial:
         trial_page = trial.new_page(width=page.rect.width, height=page.rect.height)
@@ -396,7 +409,7 @@ def _probe_layout(page, rect, html, css, archive, prose, contains_text):
         words = trial_page.get_text("words")
         if any(w[0] < rect.x0 - .5 or w[2] > rect.x1 + .5 for w in words):
             return "clip", spare
-        if not contains_text(prose, trial_page.get_text()):
+        if not contains_text(_canonical_glyph_text(prose), _canonical_glyph_text(trial_page.get_text())):
             return "missing", spare
         return "ok", spare
 
