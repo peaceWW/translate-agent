@@ -5,6 +5,7 @@ from app.translation.application.page_publication import merge_page_report
 from app.system.model.schema import LLMConfig
 from app.translation.schemas import LayoutBlock, QASummary, TranslateRequest, TranslateResult, TranslatedBlock
 from app.system.blocking import run_blocking
+from app.translation.services.pdf_runtime import run_pdf
 from app.translation.services.pdf_composer import LAYOUT_VERSION
 from app.translation.services.translation_trace import emit
 from pathlib import Path
@@ -33,7 +34,7 @@ class TranslationWorkflow:
         await run_blocking(agent._save_index)
         pdf_path = await run_blocking(agent.source_pdf_path, doc_id)
         emit("parse_start", input=str(pdf_path), pages=meta.selected_pages)
-        blocks = await run_blocking(agent.parser.parse, pdf_path, asset_dir=agent._doc_dir(doc_id) / "assets",
+        blocks = await run_pdf(agent.parser.parse, pdf_path, asset_dir=agent._doc_dir(doc_id) / "assets",
                                          pages=meta.selected_pages)
         emit("parse_finish", blocks=blocks)
         for block in blocks:
@@ -70,7 +71,7 @@ class TranslationWorkflow:
                 missing = sorted(neighbors - context_pages)
                 if missing:
                     emit("context_parse_start", pages=missing, for_page=page_number)
-                    extra = await run_blocking(agent.parser.parse, pdf_path,
+                    extra = await run_pdf(agent.parser.parse, pdf_path,
                         asset_dir=agent._doc_dir(doc_id) / "assets", pages=missing)
                     contexts.extend(extra)
                     context_pages.update(missing)
@@ -124,7 +125,7 @@ class TranslationWorkflow:
             if page_number not in meta.selected_pages:
                 emit("page_preserved", page=page_number, translated=page_number in meta.translated_pages)
                 if page_number not in meta.translated_pages:
-                    await run_blocking(agent.composer.copy_page, pdf_path,
+                    await run_pdf(agent.composer.copy_page, pdf_path,
                                             agent.page_pdf_path(doc_id, page_number), page_number)
                 continue
             meta.current_page = page_number
@@ -154,7 +155,7 @@ class TranslationWorkflow:
             emit("compose_start", page=page_number, blocks=page_blocks, translations=page_results)
             try:
                 # Native PDF work must not block the event loop serving progress requests.
-                await run_blocking(agent.composer.compose_page, pdf_path,
+                await run_pdf(agent.composer.compose_page, pdf_path,
                                         agent.page_pdf_path(doc_id, page_number), page_number,
                                         page_blocks, page_results, report=report)
                 emit("compose_finish", page=page_number, report=report)
@@ -211,7 +212,7 @@ class TranslationWorkflow:
         meta.message = "所有页面已可阅读，正在合并全文 PDF..."
         await run_blocking(agent._save_index)
         emit("assemble_start", page_count=meta.page_count)
-        await run_blocking(agent.composer.assemble_pages, pdf_path, agent.output_pdf_path(doc_id),
+        await run_pdf(agent.composer.assemble_pages, pdf_path, agent.output_pdf_path(doc_id),
                                 [agent.page_pdf_path(doc_id, p) if p in meta.translated_pages else None
                                  for p in range(1, meta.page_count + 1)])
         emit("assemble_finish", output=str(agent.output_pdf_path(doc_id)))
@@ -294,7 +295,7 @@ class TranslationWorkflow:
             tb.qa['pre_condense_translation'] = tb.translated_text
             tb.translated_text = text
         retry: dict = {}
-        await run_blocking(agent.composer.compose_page, pdf_path,
+        await run_pdf(agent.composer.compose_page, pdf_path,
                                 agent.page_pdf_path(doc_id, page_number), page_number,
                                 page_blocks, page_results, report=retry)
         return retry, page_results, len(condensed)

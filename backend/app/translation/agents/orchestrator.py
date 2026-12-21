@@ -12,6 +12,7 @@ from app.system.config import get_settings
 from app.system.model.schema import LLMConfig
 from app.translation.schemas import ChatRequest, ChatResponse, DocumentMeta, LayoutBlock, TranslateRequest, TranslateResult, TranslatedBlock
 from app.system.blocking import run_blocking
+from app.translation.services.pdf_runtime import run_pdf
 from app.translation.services.file_publication import FilePublication, UploadCoordinator
 from app.translation.services.layout_rebuild import rebind_cached_translations
 from app.translation.services.lazy import LazyService
@@ -196,7 +197,7 @@ class DocumentAgent:
         pdf_path = doc_dir / 'source.pdf'
         try:
             await run_blocking(pdf_path.write_bytes, content)
-            page_count = await run_blocking(self.parser.page_count, pdf_path)
+            page_count = await run_pdf(self.parser.page_count, pdf_path)
             if self.object_files.enabled:
                 if not user_id:
                     raise ValueError('OSS 上传需要登录用户')
@@ -546,7 +547,7 @@ class DocumentAgent:
         meta = self.get_meta(doc_id)
         try:
             source = await run_blocking(self.source_pdf_path, doc_id)
-            await run_blocking(self.composer.compose, source, self.output_pdf_path(doc_id), layout, new_blocks, report=report)
+            await run_pdf(self.composer.compose, source, self.output_pdf_path(doc_id), layout, new_blocks, report=report)
             result.output_pdf = str(self.output_pdf_path(doc_id))
             result.status = 'completed'
             result.message = '区块重译与排版完成'

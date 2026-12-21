@@ -68,7 +68,7 @@ export const api = {
     return request<DocumentMeta>('/api/documents/upload', { method: 'POST', body: form })
   },
 
-  listDocs: () => request<DocumentMeta[]>('/api/documents'),
+  listDocs: () => request<DocumentMeta[]>('/api/documents', { timeoutMs: 8000 }),
 
   deleteDoc: (docId: string) =>
     request<{ ok: boolean; doc_id: string }>(`/api/documents/${docId}`, { method: 'DELETE' }),

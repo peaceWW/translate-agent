@@ -14,7 +14,7 @@ from app.translation.agents.orchestrator import document_agent
 from app.translation.application.documents import DocumentApplication
 from app.system.blocking import run_blocking
 from app.translation.services.document_state import RUNNING
-from app.translation.services.pdf_runtime import serialized_pdf
+from app.translation.services.pdf_runtime import run_pdf, serialized_pdf
 from app.translation.services.task_repository import DocumentBusy
 from app.translation.services.pdf_composer import LAYOUT_VERSION
 from app.translation.schemas import ChatRequest, TranslateRequest
@@ -43,8 +43,8 @@ async def upload_document(request: Request, file: UploadFile = File(...)):
 
 
 @router.get("")
-def list_documents(request: Request):
-    ids = UserDocumentsRepository(engine).document_ids(current_user(request)['id'])
+async def list_documents(request: Request):
+    ids = await run_blocking(UserDocumentsRepository(engine).document_ids, current_user(request)['id'])
     return [m for m in document_agent.list_docs() if m.doc_id in ids]
 
 
@@ -53,7 +53,7 @@ async def get_document(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
-    result = document_agent.get_result(doc_id)
+    result = await run_blocking(document_agent.get_result, doc_id)
     return {"meta": meta, "result": result}
 
 
@@ -133,7 +133,7 @@ async def upload_translated(doc_id: str):
 async def get_layout(doc_id: str):
     if not document_agent.get_meta(doc_id):
         raise HTTPException(404, "文档不存在")
-    return document_agent.get_layout(doc_id)
+    return await run_blocking(document_agent.get_layout, doc_id)
 
 
 @router.get("/{doc_id}/result")
@@ -141,7 +141,7 @@ async def get_result(doc_id: str):
     meta = document_agent.get_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
-    result = document_agent.get_result(doc_id)
+    result = await run_blocking(document_agent.get_result, doc_id)
     if not result:
         return {"status": meta.status, "progress": meta.progress, "message": meta.message}
     return result
@@ -211,7 +211,7 @@ async def rebuild_layout(doc_id: str):
         raise HTTPException(409, "请等待翻译完成后再重排")
     try:
         async with document_agent.operation():
-            return await run_blocking(document_agent.rebuild_layout, doc_id)
+            return await run_pdf(document_agent.rebuild_layout, doc_id)
     except DocumentBusy:
         raise
     except ValueError as exc:
@@ -229,7 +229,7 @@ def _render_page(path: str, modified: int, page_number: int, scale: float) -> by
 
 
 @router.get("/{doc_id}/pages/{page_number}.png")
-def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"] = "source",
+async def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"] = "source",
                  scale: float = Query(default=1.6, ge=1, le=3), run_id: str | None = None):
     meta = document_agent.get_meta(doc_id)
     if not meta:
@@ -247,7 +247,7 @@ def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"
         elif meta.status == "completed" and meta.output_ready:
             path = document_agent.output_pdf_path(doc_id)
             if document_agent.object_files.enabled:
-                path = document_agent.object_files.materialize(doc_id, path, 'translated')
+                path = await run_blocking(document_agent.object_files.materialize, doc_id, path, 'translated')
         elif meta.translation_run_id and page_number in meta.translated_pages:
             path = document_agent.page_pdf_path(doc_id, page_number)
             render_number = 1
@@ -257,5 +257,5 @@ def preview_page(doc_id: str, page_number: int, kind: Literal["source", "target"
             raise HTTPException(404, "该页译文尚未生成")
     if not path.exists():
         raise HTTPException(404, "PDF 不存在")
-    content = _render_page(str(path), path.stat().st_mtime_ns, render_number, scale)
+    content = await run_pdf(_render_page, str(path), path.stat().st_mtime_ns, render_number, scale)
     return Response(content, media_type="image/png", headers={"Cache-Control": "no-cache"})

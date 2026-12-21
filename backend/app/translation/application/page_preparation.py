@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 from app.translation.services.personal_terms import apply_terms
-from app.system.blocking import run_blocking
+from app.translation.services.pdf_runtime import run_pdf
 
 from app.translation.application.contracts import PreparedPage
 
@@ -103,7 +103,7 @@ class PagePreparation:
                 return PreparedPage(page_blocks, [], {}, {}, dict(render=0, annotate=0, translate=0), 0, 0)
             if use_vision:
                 emit("render_start", page=page_number)
-                await run_blocking(self.renderer.render_page, pdf_path, page_number,
+                await run_pdf(self.renderer.render_page, pdf_path, page_number,
                                         image_path, scale=scale)
             emit("render_finish", page=page_number, skipped=not use_vision)
             rendered = perf_counter()
@@ -145,7 +145,7 @@ class PagePreparation:
             if use_vision:
                 image_path = render_dir / f"page-{page_number}.png"
                 if not image_path.exists():
-                    await run_blocking(
+                    await run_pdf(
                         self.renderer.render_page, pdf_path, page_number, image_path, scale=scale,
                     )
                 page_results = await self.vision.translate_page(

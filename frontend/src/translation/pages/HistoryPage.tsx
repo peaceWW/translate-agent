@@ -4,18 +4,27 @@ import { api, type DocumentMeta } from '../api'
 
 export default function HistoryPage() {
   const [docs, setDocs] = useState<DocumentMeta[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [error, setError] = useState('')
   const navigate = useNavigate()
 
-  useEffect(() => {
-    void api.listDocs().then(setDocs).catch(() => undefined)
-  }, [])
+  const load = () => {
+    void api.listDocs().then(items => {
+      setDocs(items)
+      setLoaded(true)
+      setError('')
+    }).catch(e => setError(e instanceof Error ? e.message : '加载失败'))
+  }
+
+  useEffect(() => { load() }, [])
 
   return (
     <div className="page">
       <header className="page-header">
         <h1>历史记录</h1>
       </header>
-      <div className="table-card">
+      {error && <p className="error notice" role="alert">{error} <button type="button" className="btn small" onClick={load}>重新加载</button></p>}
+      <div className="table-card" aria-busy={!loaded && !docs.length}>
         <table>
           <thead>
             <tr>
@@ -40,7 +49,14 @@ export default function HistoryPage() {
                 </td>
               </tr>
             ))}
-            {!docs.length && (
+            {!loaded && !docs.length && !error && (
+              <tr>
+                <td colSpan={5} className="muted">
+                  正在加载历史记录…
+                </td>
+              </tr>
+            )}
+            {loaded && !docs.length && (
               <tr>
                 <td colSpan={5} className="muted">
                   暂无历史

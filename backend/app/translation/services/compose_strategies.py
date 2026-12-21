@@ -13,6 +13,7 @@ from app.translation.services.pdf_fonts import base_text_css, merge_archives
 from app.translation.services.pdf_fonts import measured_text_width
 from app.translation.services.pdf_text import infer_text_align, repair_cached_controls, repair_legacy_prose_scripts
 from app.translation.services.toc_layout import TocContent, toc_content, insert_toc
+from app.translation.services.pdf_runtime import yield_pdf_thread
 from app.translation.services.translation_validation import translation_issue, is_literal
 from collections import Counter
 from dataclasses import dataclass
@@ -472,6 +473,7 @@ def prepare_page_plans(*, originals, translation_map, raw_blocks, report, image_
         report['absorbed_blocks'] += 1
 
     for block in originals:
+        yield_pdf_thread()
         if not block.translate:
             continue
         if is_shell_block(block.text):

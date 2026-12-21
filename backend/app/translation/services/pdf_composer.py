@@ -25,7 +25,7 @@ from app.translation.services.layout_strategy import StrategyId, is_terms_abbrev
 from app.translation.services.pdf_artwork import visible_vector_regions
 from app.translation.services.pdf_background import presentation_backgrounds
 from app.translation.services.pdf_fonts import optimize_pdf_fonts
-from app.translation.services.pdf_runtime import serialized_pdf
+from app.translation.services.pdf_runtime import serialized_pdf, yield_pdf_thread
 from app.translation.services.pdf_text import font_control_maps
 from app.translation.services.pdf_validation import _check_protected_pixels
 from app.translation.services.translation_validation import translation_issue, is_literal
@@ -204,6 +204,7 @@ class PDFComposerService:
                 if len(page_files) != len(source):
                     raise ValueError('页面未全部完成，无法导出全文')
                 for index, path in enumerate(page_files):
+                    yield_pdf_thread()
                     if path is None:
                         combined.insert_pdf(source, from_page=index, to_page=index)
                         continue
@@ -332,6 +333,7 @@ class PDFComposerService:
                                 decisions[entry[0].source_id]['bbox_adjust'] = 'separate overlapping regions'
                     safe = []
                     for item in prepared:
+                        yield_pdf_thread()
                         block, rect, html, css, floor, line_rects, archive, floating, prose = item
                         if block.source_id in overlaps_small:
                             self._retain(report, block, '与相邻译文区域重叠且无法安全分隔，已保留原文')

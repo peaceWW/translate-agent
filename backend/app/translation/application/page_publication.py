@@ -2,6 +2,7 @@
 from app.translation.services.qa import QAService
 from app.translation.application.contracts import RunToken
 from app.system.blocking import drain_on_cancel, run_blocking
+from app.translation.services.pdf_runtime import run_pdf
 
 
 def merge_page_report(*, aggregate, page_report_keys, page_number, selected_index,
@@ -80,7 +81,7 @@ class PagePublication:
             agent.assert_current_run(token.doc_id, token.run_id)
             if result.doc_id != token.doc_id or result.translation_run_id != token.run_id:
                 raise ValueError('拒绝发布旧运行的页面结果')
-            valid = await run_blocking(agent.store.valid_published_pages,
+            valid = await run_pdf(agent.store.valid_published_pages,
                                        meta.model_copy(deep=True), [page_number])
             if page_number not in valid:
                 raise ValueError('页面 PDF 未完成校验，拒绝发布')
