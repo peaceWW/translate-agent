@@ -169,7 +169,7 @@ flowchart TD
 
 ## Jenkins 部署
 
-构建与发布定义由 Jenkins 服务端的 [UAT 任务](http://192.168.21.121:8090/job/uat/job/AcademicTranslate-Agent/) 和 [PRD 任务](http://192.168.21.121:8090/job/prd/job/AcademicTranslate-Agent/) 管理。两项任务读取 Git 的 main 分支，DEPLOY 默认关闭，执行验证、构建和归档。启用 DEPLOY 后，Jenkins 上传后端源码、前端 dist 和运行所需文件，调用仓库中的 manage.sh 管理服务。Git 与 SSH 凭据由 Jenkins 管理。
+构建与发布定义由 Jenkins 服务端的 [UAT 任务](http://192.168.21.121:8090/job/uat/job/AcademicTranslate-Agent/) 和 [PRD 任务](http://192.168.21.121:8090/job/prd/job/AcademicTranslate-Agent/) 管理。发布分支以对应任务的检出配置为准。DEPLOY 默认关闭，执行验证、构建和归档。启用 DEPLOY 后，Jenkins 上传后端源码、前端 dist 和运行所需文件，调用仓库中的 manage.sh 管理服务。Git 与 SSH 凭据由 Jenkins 管理。
 
 | 环境 | 服务目录 | 默认回环端口 |
 | --- | --- | --- |
