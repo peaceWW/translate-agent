@@ -173,15 +173,17 @@ flowchart TD
 
 | 环境 | 服务目录 | 默认回环端口 |
 | --- | --- | --- |
-| UAT | `/software_team/academic-translate` | 9011 |
-| PRD | `/home/webmaster/academic-translate` | 9012 |
+| UAT | `/software_team/app/academic-translate` | 9011 |
+| PRD | `/home/webmaster/app/academic-translate` | 9012 |
 
-1. Jenkins 检出源码、验证后端、编译前端，并通过 SSH 上传 `backend/app`、依赖清单和 `frontend/dist`。
-2. 在目标服务器准备该环境的私有 YAML。发布时服务器取得发布锁并通过 manage.sh 停止当前目录的服务。缺少私有 YAML 时任务返回失败。
-3. 发布脚本安装所需后端依赖、整体替换后端源码和前端产物，并检查 YAML 与部署目录。
+1. Jenkins 在工作区检出源码、验证后端并编译前端。将 Git 中的前后端项目文件和构建后的 `frontend/dist` 一起打包。运行数据与依赖缓存由各环境单独管理。
+2. Jenkins 通过 SSH 将整包上传到目标应用目录下的暂存目录并核对清单，安装 `manage.sh` 后调用它停止当前目录的旧服务。
+3. 解包安装完整项目，逐项报告落地路径。Jenkins 通过 SSH 单独上传 Git 中对应环境的运行 YAML，首次以权限 600 安装，后续发布保留服务器已有的运行配置。
 4. manage.sh 启动单进程，再检查 API 与 SPA。任一步失败时 Jenkins 返回非零，按流水线输出和服务日志人工排查。
 
-构建节点需要 Linux、Python 3.13、Node.js 及 SSH/SCP/sshpass。目标机需要 Python 3.13（含 venv）、tar、flock、curl 和中文字体，并配置 Nginx 的 HTTPS 与回环代理。UAT/PRD 的数据库、SSO、日志和数据目录由各自的 YAML 管理，发布保留当前目录的私有配置与数据。
+构建节点需要 Linux、Python 3.13、Node.js 及 SSH/SCP/sshpass。目标机需要 Python 3.13（含 venv）、tar、curl 和中文字体，并配置 Nginx 的 HTTPS 与回环代理。UAT/PRD 的数据库、SSO、日志和数据目录由各自的 YAML 管理，发布保留当前目录的私有配置与数据。
+
+在 Jenkins 保持 `DEPLOY=false` 并选择 `CHECK_TARGET=true`，可检查目标机上的配置与文件是否可读。
 
 在目标应用目录执行以下命令，将 `uat` 换成实际环境：
 

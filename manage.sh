@@ -2,11 +2,6 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-locked=false
-if [[ ${1:-} == --locked ]]; then
-    locked=true
-    shift
-fi
 COMMAND=${1:-status}
 TARGET=${2:-all}
 
@@ -30,11 +25,6 @@ esac
 [[ "$COMMAND" != setup ]] || { usage >&2; exit 2; }
 
 umask 027
-if ! "$locked"; then
-    exec 9>>"$ROOT/deploy.lock"
-fi
-flock -n 9 || { echo '发布或服务操作正在进行' >&2; exit 1; }
-
 backend="$ROOT/backend"
 python="$backend/.venv/bin/python"
 pidfile="$ROOT/.runtime/backend.pid"
@@ -116,7 +106,7 @@ start() {
     (
         cd "$backend"
         exec nohup "$python" -u -m app.serve "$TARGET" start
-    ) </dev/null >>"$process_log" 2>&1 9>&- &
+    ) </dev/null >>"$process_log" 2>&1 &
     pid=$!
     timestamp=$(process_stamp "$pid") || return 1
     printf '%s %s %s\n' "$pid" "$timestamp" "$TARGET" > "$pidfile.tmp"

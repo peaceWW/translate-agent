@@ -15,7 +15,7 @@ app:
   # 认证实现。
   # sso  ：统一登录。必须配齐下方 oidc 参数，否则拒绝登录。
   # local：仅本地开发。允许用户名密码注册和登录，禁止用于生产。
-  auth_mode: sso
+  auth_mode: local
 
   # 模型调用实现。当前内置 openai_compat，走 OpenAI 兼容 Chat Completions。
   model_provider: openai_compat
