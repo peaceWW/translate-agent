@@ -43,14 +43,37 @@ function Show-Usage {
     Write-Host ""
 }
 
+$LogDir = Join-Path $ProjectRoot "logs"
+
 function Ensure-RuntimeDir {
     if (-not (Test-Path $RuntimeDir)) {
         New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
     }
 }
 
+function Ensure-LogDir {
+    if (-not (Test-Path $LogDir)) {
+        New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    }
+}
+
 function Get-PidFile([string]$Name) { Join-Path $RuntimeDir "$Name.pid" }
-function Get-LogFile([string]$Name) { Join-Path $RuntimeDir "$Name.log" }
+function Get-LogPointer([string]$Name) { Join-Path $RuntimeDir "$Name.logpath" }
+function Get-LogFile([string]$Name) {
+    if ($Name -eq "backend") {
+        $pointer = Get-LogPointer $Name
+        if (Test-Path $pointer) {
+            $saved = (Get-Content $pointer -Raw).Trim()
+            if ($saved) { return $saved }
+        }
+        $latest = Get-ChildItem -Path $LogDir -Filter "AcademicTranslate-*.log" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($latest) { return $latest.FullName }
+        return $LogDir
+    }
+    return (Join-Path $RuntimeDir "$Name.log")
+}
 
 function Read-Pid([string]$Name) {
     $file = Get-PidFile $Name
@@ -112,13 +135,15 @@ function Get-BackendPython {
     return $null
 }
 
-function Ensure-BackendEnv {
-    $envFile = Join-Path $BackendDir ".env"
-    $example = Join-Path $BackendDir ".env.example"
-    if (-not (Test-Path $envFile) -and (Test-Path $example)) {
-        Copy-Item $example $envFile
-        Write-Host "[setup] 已从 .env.example 复制 backend/.env"
-    }
+function Get-ConfiguredBackendPort {
+    $python = Get-BackendPython
+    if (-not $python) { return 9010 }
+    Push-Location $BackendDir
+    try {
+        $port = & $python -m app.serve local port
+        if ($LASTEXITCODE -ne 0) { throw "读取 local 配置失败" }
+        return [int]$port
+    } finally { Pop-Location }
 }
 
 function Get-ServiceStatus([string]$Name, [int]$Port, [string]$HealthUrl) {
@@ -144,22 +169,17 @@ function Stop-Tree([int]$ProcessId) {
     & taskkill /PID $ProcessId /T /F 2>$null | Out-Null
 }
 
-function Stop-ServiceByName([string]$Name, [int]$Port) {
+function Stop-ServiceByName([string]$Name) {
     $pidVal = Read-Pid $Name
     if ($null -ne $pidVal -and (Test-ProcessRunning $pidVal)) {
         Write-Host "[stop] 停止 $Name (pid=$pidVal)"
         Stop-Tree $pidVal
-    }
-    foreach ($p in (Get-ListeningPids $Port)) {
-        Write-Host "[stop] 释放端口 $Port (pid=$p)"
-        Stop-Tree $p
     }
     Clear-Pid $Name
 }
 
 function Start-Backend {
     Ensure-RuntimeDir
-    Ensure-BackendEnv
     $status = Get-ServiceStatus "backend" $BackendPort "http://$BackendHost`:$BackendPort/api/health"
     if ($status.State -eq "running") {
         Write-Host "[start] 后端已在运行 (port=$BackendPort)"
@@ -170,12 +190,14 @@ function Start-Backend {
     }
     $python = Get-BackendPython
     if (-not $python) { throw "未找到 backend/.venv。请先运行: manage.bat setup" }
-    $log = Get-LogFile "backend"
+    Ensure-LogDir
+    $log = Join-Path $LogDir "backend-process.log"
+    Set-Content -Path (Get-LogPointer "backend") -Value $log -Encoding ascii
     $launcher = Join-Path $RuntimeDir "start-backend.cmd"
     $lines = @(
         "@echo off",
         "cd /d `"$BackendDir`"",
-        "`"$python`" -m uvicorn app.main:app --host $ListenAddress --port $BackendPort --reload > `"$log`" 2>&1"
+        "`"$python`" -m app.serve local start --reload >> `"$log`" 2>&1"
     )
     Set-Content -Path $launcher -Value $lines -Encoding ASCII
     Write-Host "[start] 启动后端 -> http://$BackendHost`:$BackendPort"
@@ -203,6 +225,7 @@ function Start-Frontend {
     $lines = @(
         "@echo off",
         "cd /d `"$FrontendDir`"",
+        "set `"DEV_BACKEND_PORT=$BackendPort`"",
         "npm run dev -- --host $ListenAddress --port $FrontendPort --strictPort > `"$log`" 2>&1"
     )
     Set-Content -Path $launcher -Value $lines -Encoding ASCII
@@ -261,7 +284,7 @@ function Invoke-Setup {
     Write-Host "[setup] 安装后端依赖 ..."
     & $venvPython -m pip install -U pip
     & $venvPython -m pip install -r (Join-Path $BackendDir "requirements.txt")
-    Ensure-BackendEnv
+    if ($LASTEXITCODE -ne 0) { throw "后端依赖安装失败" }
     if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw "未找到 npm，请先安装 Node.js" }
     $nodeModules = Join-Path $FrontendDir "node_modules"
     if (-not (Test-Path $nodeModules)) {
@@ -287,40 +310,44 @@ if ($Target -notin @("all", "backend", "frontend")) {
     throw "Target 只能是 all、backend 或 frontend"
 }
 
+if ($Command -ne "setup" -and $Command -ne "stop") {
+    $BackendPort = Get-ConfiguredBackendPort
+}
+
 switch ($Command) {
     "setup" { Invoke-Setup }
     "start" {
         Write-Host ">>> 启动本地环境 ($Target)"
         if ($Target -in @("all", "backend")) {
             Start-Backend
-            Wait-ServiceReady "backend" $BackendPort "http://$BackendHost`:$BackendPort/api/health" | Out-Null
+            if (-not (Wait-ServiceReady "backend" $BackendPort "http://$BackendHost`:$BackendPort/api/health")) { exit 1 }
         }
         if ($Target -in @("all", "frontend")) {
             Start-Frontend
-            Wait-ServiceReady "frontend" $FrontendPort "http://$BackendHost`:$FrontendPort/" | Out-Null
+            if (-not (Wait-ServiceReady "frontend" $FrontendPort "http://$BackendHost`:$FrontendPort/")) { exit 1 }
         }
         Show-Status
     }
     "stop" {
         Write-Host ">>> 停止本地环境 ($Target)"
-        if ($Target -in @("all", "frontend")) { Stop-ServiceByName "frontend" $FrontendPort }
-        if ($Target -in @("all", "backend")) { Stop-ServiceByName "backend" $BackendPort }
+        if ($Target -in @("all", "frontend")) { Stop-ServiceByName "frontend" }
+        if ($Target -in @("all", "backend")) { Stop-ServiceByName "backend" }
         Start-Sleep -Seconds 1
         Show-Status
     }
     "status" { Show-Status }
     "restart" {
         Write-Host ">>> 重启本地环境 ($Target)"
-        if ($Target -in @("all", "frontend")) { Stop-ServiceByName "frontend" $FrontendPort }
-        if ($Target -in @("all", "backend")) { Stop-ServiceByName "backend" $BackendPort }
+        if ($Target -in @("all", "frontend")) { Stop-ServiceByName "frontend" }
+        if ($Target -in @("all", "backend")) { Stop-ServiceByName "backend" }
         Start-Sleep -Seconds 1
         if ($Target -in @("all", "backend")) {
             Start-Backend
-            Wait-ServiceReady "backend" $BackendPort "http://$BackendHost`:$BackendPort/api/health" | Out-Null
+            if (-not (Wait-ServiceReady "backend" $BackendPort "http://$BackendHost`:$BackendPort/api/health")) { exit 1 }
         }
         if ($Target -in @("all", "frontend")) {
             Start-Frontend
-            Wait-ServiceReady "frontend" $FrontendPort "http://$BackendHost`:$FrontendPort/" | Out-Null
+            if (-not (Wait-ServiceReady "frontend" $FrontendPort "http://$BackendHost`:$FrontendPort/")) { exit 1 }
         }
         Show-Status
     }

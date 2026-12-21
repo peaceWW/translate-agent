@@ -7,6 +7,9 @@ venv/
 backend/data/
 *.pdf
 
+# Private runtime configuration. Public defaults are in backend/application.defaults.yml.
+/backend/application-*.yml
+
 # Node
 node_modules/
 frontend/dist/
@@ -19,17 +22,13 @@ frontend/dist/
 
 # Local runtime (pid/logs from manage scripts)
 .runtime/
+/logs/
 
 # Local PDF diagnostics and test scratch files
 backend/tmp/
 
-# Jenkins build workspace
-.ci-venv/
-ci-output/
-
 # Local diagnostics and private configuration
 .env.*
-!.env.example
 /output/
 /tmp/
 backend/tests/tmp*/
@@ -38,6 +37,9 @@ backend/_t.docx
 # Python packaging artifacts
 build/
 *.egg-info/
+
+# Private TLS keys must never enter the repository
+*.key
 
 # Local documentation (kept on disk, never committed)
 /docs/

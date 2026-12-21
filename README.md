@@ -9,9 +9,9 @@
 - 注册/登录后只显示本人上传文档；预览、下载、结果和删除接口均检查归属。
 - 上传不再自动翻译；详情页支持页码范围（如 `1-3,5,8-10`），未选页保留此前译文，没有译文的页面显示原文。
 - “我的术语库”支持新增、编辑、删除不翻译的词汇，任务启动时固定快照。
-- 所有账户的推理、翻译和视觉模型统一固定为 DeepSeek，具体见“配置说明”。
+- 所有账户共用配置文件中的模型连接，具体见“配置说明”。
 - 删除会移除原文、译文及相关页面文件；正在处理的任务不可删除。
-- 账户及权限使用 MySQL（DATABASE_URL），开发可使用 SQLite；旧文档默认无归属、不可见。
+- 账户及权限通过 YAML 的 database.url 连接 MySQL，开发可使用 SQLite；旧文档默认无归属、不可见。
 
 详细设计、数据库配置及接口见 个人空间与选页翻译（本地文档：`docs/个人空间与选页翻译.md`）。
 
@@ -48,7 +48,7 @@
 
 ## 项目架构（当前实现）
 
-这是带有分层目录的单体应用：浏览器调用 HTTP API，API 通过惰性 `DocumentAgent` 兼容门面访问应用实例并编排任务；PDF、模型和存储能力以 Python 模块集成。目录体现职责分组；任务仓储、账户/文件数据访问、HTTP 认证、文件发布及 PDF 保护校验已分离，并有静态边界/无循环测试。编排与算法仍在同一进程，没有引入完整领域驱动架构。
+这是带有分层目录的单体应用：浏览器调用 HTTP API，API 通过惰性 `DocumentAgent` 兼容门面访问应用实例并编排任务；PDF、模型和存储能力以 Python 模块集成。目录体现职责分组；任务仓储、账户/文件数据访问、HTTP 认证、文件发布及 PDF 保护校验已分离，并以单元测试约束系统代码对翻译业务的依赖方向。编排与算法仍在同一进程，没有引入完整领域驱动架构。
 
 ```mermaid
 flowchart TD
@@ -86,31 +86,20 @@ flowchart TD
 
 ### 核心模块
 
-下表中 `agents/`、`services/` 均相对 `backend/app/`；这些模块通过普通 Python 导入和方法调用协作。
-
-| 模块 | 主要职责 |
+| 路径 | 修改范围 |
 | --- | --- |
-| `frontend/src/pages/` | 翻译列表、历史记录、文档详情、模型配置 |
-| `backend/app/api/` | 上传、任务启动、进度查询、页面预览、下载和模型配置接口 |
-| `agents/orchestrator.py` | 固定任务模型配置，编排解析、翻译、QA、逐页发布和最终组装 |
-| `agents/layout_annotator.py` | 结合规则及模型识别样式；默认仅对不确定区域调用模型 |
-| `agents/vision_translator.py`、`translator.py` | 页面视觉翻译和文本翻译/回退 |
-| `agents/page_repair.py` | 对页面中的问题区块进行修复尝试 |
-| `services/pdf_regions.py`、`pdf_background.py` | 几何边界与背景识别；解析、后续合并及保护逻辑共享规则 |
-| `api/auth.py`、`services/account_repository.py` | HTTP 会话/归属检查与账户、术语、配置数据访问分离；`services/accounts.py` 保留兼容导出 |
-| `services/database.py`、`schema_migrations.py` | SQLAlchemy 表及引擎、串行初始化、有序 schema 基线版本 |
-| `services/task_repository.py` | 原子 JSON 快照、任务路径、已发布页有效性核对与跨进程工作目录锁 |
-| `services/file_publication.py` | 上传状态协调、运行版本检查、异步线程适配；上传失败保留本地结果 |
-| `services/object_storage.py`、`object_repository.py` | S3 上传/校验/下载/删除，与对象元数据事务分离 |
-| `services/pdf_validation.py`、`terms_layout.py` | PDF 像素保护检查与共用术语 HTML 格式化，不依赖上层策略 |
-| `services/pdf_parser.py`、`semantic_builder.py` | 提取文本、字体、行框及图片信息，构建可翻译区块和段落结构 |
-| `services/layout_strategy.py`、`document_structure.py` | 选择排版策略，识别命令、字段列表和目录等结构 |
-| `services/translation_validation.py`、`qa.py`、`protection.py` | 校验译文覆盖、受保护标记、数字、单位、引用和科学符号 |
-| `services/pdf_composer.py` | 在原 PDF 副本中替换文字，试排译文，检查元素保留情况 |
-| `services/pdf_fonts.py`、`toc_layout.py`、`math_layout.py` | 中文字体、目录排版、换行与数学内容处理 |
-| `services/page_pipeline.py`、`pdf_runtime.py` | 有界页面并发、按序消费结果，以及原生 PDF 操作串行保护 |
-| `services/llm.py` | 模型配置、请求限流、超时、重试与耗时记录 |
-| `services/layout_rebuild.py` | 将已有译文重新绑定到新解析的区域，支持不调用模型的重排 |
+| backend/app/main.py、web.py、serve.py | FastAPI 装配、SPA 托管和按环境启动 |
+| backend/app/system/config.py、yaml_config.py | 配置模型、校验、YAML 加载与模型设置写入 |
+| backend/app/system/auth/ | 本地会话、Keycloak、管理员身份、账户仓储与登录接口 |
+| backend/app/system/db/ | SQLAlchemy 连接、表定义、数据库版本与迁移 |
+| backend/app/system/model/、storage/ | 模型请求限流、运行配置、S3、本地存储和对象元数据 |
+| backend/app/system/logging_setup.py、middleware.py、request_context.py、trace.py | 运行日志、请求 ID、网关和诊断日志写入 |
+| backend/app/translation/api/ | 文档接口、文档归属校验和个人术语接口 |
+| backend/app/translation/application/、agents/ | 用例编排、任务版本与按页发布、模型翻译和修复 |
+| backend/app/translation/services/、schemas.py | PDF 解析/排版/QA、任务快照和业务数据类型 |
+| frontend/src/shell/、system/、translation/ | 应用导航、会话与模型设置、翻译工作台和业务 API |
+
+后端依赖方向为翻译业务调用系统服务。认证判断用户身份，文档归属和术语范围由翻译业务判断。前端由页面入口和导航组合系统界面及业务页面，业务接口通过 system/http.ts 发起请求。
 
 ### 翻译处理流程
 
@@ -130,7 +119,7 @@ flowchart TD
 | 数据 | 当前持久化位置与流向 |
 | --- | --- |
 | 用户、会话、归属 | `AccountRepository` → `users`、`sessions`、`document_owners` 等关系表；文档接口依赖 `document_access` 校验归属 |
-| 全局模型与个人术语 | `global_model_config`、`personal_terms`；任务启动读取副本，术语快照进入任务元数据 |
+| 全局模型与个人术语 | 模型连接来自当前环境 YAML 的 `llm` 段；个人术语仍在 `personal_terms`。任务启动读取副本，术语快照进入任务元数据 |
 | 任务索引与进度 | `DocumentAgent._docs` 内存 + `TaskRepository` 原子保存 `DATA_DIR/documents.json`；该索引为发布权威，启动独占锁后恢复中断状态，没有独立调度器 |
 | 解析与翻译结果 | `LayoutBlock` → `TranslatedBlock` → QA/排版报告；写入 `layout.json`、`result.json`，同时保留内存缓存 |
 | 原文、页面与最终文件 | 本地 `source.pdf` → 运行目录单页 PDF → `translated.pdf`；预览渲染实际源文件或已发布页 |
@@ -161,7 +150,7 @@ flowchart TD
 
 ### 性能策略
 
-- 默认同时准备 2 页，同一事件循环内各 `LLMService` 实例共享模型并发上限 3；预取窗口默认为 4 页，语义单元并发默认为 3；页面按顺序发布，PDF 原生操作使用串行保护。
+- 页面准备、预取、语义单元和模型并发由 YAML 配置。各模型客户端实例共用当前进程的请求预算；页面按顺序发布，PDF 原生操作使用串行保护。
 - 明确的样式优先用规则识别；复用有效译文及重复内容缓存，减少模型请求。
 - 模型排队预算默认 60 秒，请求预算默认 150 秒（包含 SDK 重试）；日志区分排队与请求耗时。PDF 日志新增锁等待与执行耗时，补译日志记录页面与待修复块数量。
 - 字体数据及页面渲染使用缓存；全文输出执行字体优化。
@@ -170,75 +159,40 @@ flowchart TD
 
 ## 目录结构
 
-```text
-Translate-Agent/
-├── backend/
-│   ├── app/
-│   │   ├── agents/          # 文档编排、样式识别、翻译与修复
-│   │   ├── api/             # 账户、术语、文档与模型接口
-│   │   ├── core/            # 环境配置与日志
-│   │   ├── models/          # 数据结构
-│   │   └── services/        # PDF、排版、校验、模型请求与并发
-│   ├── scripts/             # 区域诊断与历史文件迁移 OSS
-│   ├── tests/               # 单元和 PDF 回归测试
-│   ├── data/                # 运行时数据，首次运行后生成
-│   ├── .env.example
-│   └── requirements.txt
-├── frontend/
-│   ├── src/                 # React 页面、阅读组件、API 与样式
-│   └── checks/              # 浏览器检查脚本
-├── scripts/                 # Jenkins 构建部署与契约生成
-├── manage.sh
-├── deploy/                  # Nginx 代理模板
-├── Jenkinsfile              # 构建、测试、归档、部署流水线
-├── docs/                    # 设计方案与问题修复记录
-├── .runtime/                # 本地服务日志及 PID
-├── manage.bat
-└── README.md
+- `backend/app/system/` 放运行配置、认证、日志、数据库和外部服务适配。
+- `backend/app/translation/` 放文档与术语的 HTTP 接口、翻译编排、PDF 处理和 QA。
+- `backend/application.defaults.yml` 是统一的配置参考和本地默认值。运行 YAML 同样位于 `backend/`。OIDC 公共 CA 位于 `backend/config/<环境>/`。
+- `backend/tests/` 放后端回归测试。
+- `frontend/src/` 按应用外壳 `shell/`、账户和设置 `system/`、翻译工作台 `translation/` 划分。浏览器检查位于 `frontend/checks/`。
+- 根目录 `scripts/` 放 Linux 本地开发的启停脚本。根目录 `manage.sh` 和 `manage.bat` 是服务管理入口。
+- `backend/data/`、`logs/`、`.runtime/` 保存运行数据、日志和进程状态。项目文档位于 `docs/`。
+
+## Jenkins 部署
+
+构建与发布定义由 Jenkins 服务端的 [UAT 任务](http://192.168.21.121:8090/job/uat/job/AcademicTranslate-Agent/) 和 [PRD 任务](http://192.168.21.121:8090/job/prd/job/AcademicTranslate-Agent/) 管理。两项任务读取 Git 的 main 分支，DEPLOY 默认关闭，执行验证、构建和归档。启用 DEPLOY 后，Jenkins 上传后端源码、前端 dist 和运行所需文件，调用仓库中的 manage.sh 管理服务。Git 与 SSH 凭据由 Jenkins 管理。
+
+| 环境 | 服务目录 | 默认回环端口 |
+| --- | --- | --- |
+| UAT | `/software_team/academic-translate` | 9011 |
+| PRD | `/home/webmaster/academic-translate` | 9012 |
+
+1. Jenkins 检出源码、验证后端、编译前端，并通过 SSH 上传 `backend/app`、依赖清单和 `frontend/dist`。
+2. 在目标服务器准备该环境的私有 YAML。发布时服务器取得发布锁并通过 manage.sh 停止当前目录的服务。缺少私有 YAML 时任务返回失败。
+3. 发布脚本安装所需后端依赖、整体替换后端源码和前端产物，并检查 YAML 与部署目录。
+4. manage.sh 启动单进程，再检查 API 与 SPA。任一步失败时 Jenkins 返回非零，按流水线输出和服务日志人工排查。
+
+构建节点需要 Linux、Python 3.13、Node.js 及 SSH/SCP/sshpass。目标机需要 Python 3.13（含 venv）、tar、flock、curl 和中文字体，并配置 Nginx 的 HTTPS 与回环代理。UAT/PRD 的数据库、SSO、日志和数据目录由各自的 YAML 管理，发布保留当前目录的私有配置与数据。
+
+在目标应用目录执行以下命令，将 `uat` 换成实际环境：
+
+```bash
+bash manage.sh status uat
+bash manage.sh restart uat
 ```
 
-## Jenkins 部署（Linux，无 Docker）
-
-仓库已提供 [Jenkinsfile](Jenkinsfile)，在 Jenkins 中选择 Pipeline from SCM，脚本路径保持 `Jenkinsfile` 即可加载构建、测试和部署流程。流水线使用 `agent any`，默认要求执行节点主机名与 `TARGET_HOST=sh-AI-WS121` 匹配，前端与 API 共用 `9010` 端口。节点依赖、权限及操作说明见 Jenkins 部署文档（本地文档：`docs/Jenkins部署.md`）。
+启动失败查看 `logs/uvicorn.log` 及应用日志。恢复上一版本时重新发布对应的 Git 提交。主机准备和故障处理见[运行手册](docs/operations/OPERATIONS.md)。
 
 ## 快速开始
-
-### 部署拓扑与发布流程（当前实现）
-
-```mermaid
-flowchart LR
-    Dev[开发浏览器] --> Vite[Vite 5173]
-    Vite -->|代理 API| Main[app.main 9010]
-    Jenkins[Jenkins 执行节点] --> Build[后端 unittest 与前端构建]
-    Build --> Release[发布包与 releases 目录]
-    Release --> Current[current 链接与 Uvicorn 单 worker]
-    Prod[生产浏览器] --> Web[app.web 9010]
-    Current --> Web
-    Web --> Shared[shared 数据 配置 日志]
-    Web --> Remote[数据库 OSS 模型服务]
-```
-
-开发入口为 `app.main:app`，前端另起 Vite；生产入口为 [app.web](backend/app/web.py)，使用 `FRONTEND_DIST` 托管前端构建产物。`vite preview` 未配置 API 代理，不能直接替代上述完整启动方式。
-
-[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验。UAT 与 PRD 都用对应 SSH 凭据上传发布包：UAT 为 `wuzhiyuan@192.168.21.121:/software_team/app/academic-translate`，PRD 为 `webmaster@10.1.5.220:/home/webmaster/app/academic-translate`。目标机只解压本次构建、切换 `current` 并用 `manage.sh` 拉起进程，不安装 systemd，也不做开机自启或启动后健康自检。进程没有启动时恢复上一版代码。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。进程控制见 [manage.sh](manage.sh)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
-
-#### Jenkins 首次发布准备
-
-1. 构建节点使用 sshpass 和临时 Python 3.13 环境运行测试。目标机需管理员预装 Python 3.13、venv、pip 及 Noto CJK 字体。发布只校验依赖并将每个版本的 .venv 链接到 shared/.venv。依赖升级前备份旧虚拟环境，代码回滚不会自动恢复依赖。将同一提交的 backend/requirements.txt 上传到目标机，以部署账号在该文件所在目录执行以下命令。若已有运行中的服务，先安排维护窗口，避免原地修改运行中的依赖。
-
-   ```bash
-   APP=/home/webmaster/app/academic-translate  # UAT 改为 /software_team/app/academic-translate
-   mkdir -p "$APP"/{releases,shared/{data,logs,fonts}}
-   python3.13 -m venv "$APP/shared/.venv"
-   "$APP/shared/.venv/bin/python" -m pip install -r requirements.txt
-   "$APP/shared/.venv/bin/python" -m pip check
-   ```
-
-2. 管理员备份数据库和应用数据，暂停旧服务写入，核对 shared 中配置、证书、数据及绝对路径。处理旧 current 链接和 deploy.lock 的属主。不要将指向 /data/jenkins 的链接作为回滚版本。核对数据库版本兼容性后再切换。
-3. 在目标应用目录准备 releases、shared/{data,logs,fonts} 和 shared/backend.env，部署用户须可写目录并可读配置。限制应用目录权限为 0750，配置文件为 0600。禁止共享可写的应用根目录。
-4. 确认目标机可用 nohup、setsid、flock 以及中文字体。UAT 监听 127.0.0.1:9011，PRD 监听 127.0.0.1:9012，Nginx 代理到对应端口。迁移前停用旧的 systemd 服务，避免争用端口。发布不会再安装或启用开机启动。
-5. 首次部署后，在应用根目录执行 `./manage.sh status`、`./manage.sh start`、`./manage.sh stop` 或 `./manage.sh restart`。使用部署用户操作，无需 sudo。进程信息保存在 shared/backend.pid，启动日志在 shared/logs/uvicorn.log。服务器重启或进程异常退出后需手动启动或重新发布。
-
 
 ### 环境准备
 
@@ -247,7 +201,7 @@ flowchart LR
 - 可访问的模型服务；视觉翻译需要模型支持图片输入。
 - 中文字体：当前字体处理优先查找 Windows 字体，可使用微软雅黑或宋体配置。其他系统需自行准备字体并验证排版效果。
 
-### Windows 项目管理脚本
+### 本地项目管理脚本
 
 在项目根目录执行。Windows 使用 `manage.bat`，Linux 使用 `manage.sh`：
 
@@ -258,9 +212,9 @@ manage.bat status
 ```
 
 ```bash
-./manage.sh setup
-./manage.sh start
-./manage.sh status
+bash manage.sh setup
+bash manage.sh start
+bash manage.sh status
 ```
 
 停止或重启：
@@ -271,12 +225,12 @@ manage.bat restart
 manage.bat restart backend
 ```
 
-本地启停只使用 `manage.bat` 或 `manage.sh`。
+本地启停使用 `manage.bat` 或 `manage.sh`。
 
 - 前端：<http://127.0.0.1:5173>
 - API 文档：<http://127.0.0.1:9010/docs>
 - 健康检查：<http://127.0.0.1:9010/api/health>
-- 日志：`.runtime/backend.log`、`.runtime/frontend.log`
+- 日志：后端 `logs/AcademicTranslate-年月日时分秒.log`，前端 `.runtime/frontend.log`
 
 首次打开后，在“模型配置”中测试连接，然后返回翻译列表上传 PDF。完成后进入详情页阅读或导出译文。
 
@@ -289,9 +243,7 @@ cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-# 仅首次初始化时执行，已有 .env 时保留原配置
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 9010
+python -m app.serve local start --reload
 ```
 
 前端，在另一个窗口中执行：
@@ -302,44 +254,33 @@ npm install
 npm run dev
 ```
 
-前端开发服务器将 `/api` 请求代理至本机后端 `9010` 端口。默认监听 `0.0.0.0`；局域网设备可访问 `http://<服务机器的局域网 IP>:5173`，需要系统防火墙允许访问。
+前端开发服务器默认将 API 请求代理至本机后端 9010 端口。管理脚本会把 YAML 中的实际端口传给 Vite，手动启动时可设置 DEV_BACKEND_PORT。默认监听 `0.0.0.0`；局域网设备可访问 `http://<服务机器的局域网 IP>:5173`，需要系统防火墙允许访问。
 
 当前服务提供账户登录及个人数据隔离；已登录用户只能查看脱敏模型配置和测试连接。不要直接作为公开互联网服务部署。页面图像和待译文字会发送给配置的模型服务，本地存储不等于完全离线翻译。
 
 ## 配置说明
 
-所有账户的推理、翻译、视觉和健康检查共用数据库 `global_model_config` 中 `id=1` 的 JSON 配置。初始模型为 `DeepSeek-V4.1-Flash-1017`，地址为 `http://192.168.21.199:8008/v1`，输出上限 16384，无需个人密钥。管理员维护 `value` 的 `model`、`base_url`、`api_key` 等字段，翻译和视觉角色始终继承主模型。新任务读取最新值，运行中的任务保留快照。模型连接不再读取环境变量、旧 JSON 文件或个人模型表。术语仍按账户隔离。
+所有应用配置 YAML 都在 backend/ 下。[application.defaults.yml](backend/application.defaults.yml) 列出完整字段，也是全新本地环境的无凭据默认配置。
 
-数据库 v3 可在 backend 下运行 `python -m scripts.stage_global_model` 提前建表并初始化，保留已有全局行及旧表。新代码启动或运行 `python -m scripts.migrate_database` 时登记 v4。旧代码拒绝高版本数据库，回退前须停写并恢复匹配的数据库备份。翻译方式在全局配置中设置。
-采样温度由请求代码固定，不提供温度配置项。
-
-以下性能参数可在 `backend/.env` 中配置，修改后重启后端：
-
-| 环境变量 | 默认值 | 作用 |
+| 环境 | 运行文件 | 监听与认证 |
 | --- | --- | --- |
-| `PAGE_CONCURRENCY` | `2` | 单任务页面准备并发，范围 1–3 |
-| `PAGE_PREFETCH` | `4` | 页面预取窗口，范围 1–12，实际不少于准备并发；限制待发布结果占用 |
-| `SEMANTIC_CONCURRENCY` | `3` | 单页文本语义单元并发，范围 1–6 |
-| `LLM_QUEUE_TIMEOUT_SECONDS` | `60` | 模型请求等待并发名额的最长时间（秒） |
-| `LLM_CONCURRENCY` | `3` | 模型请求并发上限，范围 1–12 |
-| `LLM_TIMEOUT_SECONDS` | `120` | 模型请求超时（秒） |
-| `LLM_REQUEST_BUDGET_SECONDS` | `150` | 取得并发名额后的请求预算，含 SDK 重试，不含排队（秒） |
-| `LLM_MAX_RETRIES` | `1` | 请求重试次数，范围 0–2 |
-| `LAYOUT_ONLY_UNCERTAIN` | `true` | 仅对不确定区域请求模型辅助样式识别 |
-| `DATA_DIR` | `./data` | 数据目录，相对后端工作目录解析 |
-| `PDF_REGION_ANALYSIS` | `true` | 启用几何区域分析 |
-| `DATABASE_URL` | 空 | 空时使用 DATA_DIR/accounts.sqlite3；可设置 MySQL 连接串 |
-| `STORAGE_BACKEND` | `local` | local 或 s3；后者要求完整 OSS 配置 |
-| `UPLOAD_TRANSLATED_TO_OSS` | 代码默认 false；示例 true | 本地模式完整译文自动上传开关 |
-| `S3_ENDPOINT_URL`、`S3_ACCESS_KEY`、`S3_SECRET_KEY` | 空 | S3 兼容服务与服务端凭据；不填真实凭据到版本库 |
-| `S3_BUCKET`、`S3_REGION` | academic-translate-files / us-east-1 | 现有 bucket 与签名区域 |
-| `CJK_SANS_REGULAR/BOLD`、`CJK_SERIF_REGULAR/BOLD` | 由字体查找逻辑决定 | 指定中文字体文件；Linux 使用 Noto CJK |
-| `FRONTEND_DIST` | 生产入口必须提供 | app.web 的前端构建目录 |
-| `BACKEND_LOG` | 由日志初始化逻辑决定 | 可指定运行日志文件 |
+| local | backend/application-local.yml，缺失时读取公共默认配置 | 默认 0.0.0.0:9010，使用本地账户 |
+| uat | UAT 主机的 backend/application-uat.yml | 127.0.0.1:9011，使用统一登录 |
+| prd | PRD 主机的 backend/application-prd.yml | 127.0.0.1:9012，使用统一登录 |
 
-配置从进程环境及当前工作目录的 `.env` 加载，部署时 Uvicorn 读取 `shared/backend.env`；修改后重启后端。全局配置中的 `translation_mode=auto/text/vision` 是数据库字段，不是环境变量。复制示例会开启本地自动上传，但仍需填写 OSS 地址和凭据，开关本身不代表上传已成功。
+首次部署时，以公共默认配置为参考，在目标服务器准备对应的私有 YAML，设置 profile、监听和认证项，再补全该环境的连接参数。私有文件由 Git 忽略。UAT/PRD 只读取各自的运行文件，local 可以使用环境变量覆盖配置。
 
-提高并发受模型服务限流、网络、内存和 PDF 排版速度影响，不保证等比例提速。
+| 配置段 | 职责与可选项 |
+| --- | --- |
+| `app`、`oidc` | 认证实现 `local` 或 `sso`、管理员身份、Keycloak、会话时间与专用 CA。UAT/PRD 走统一登录 |
+| `server` | 监听主机及端口、数据目录与 SPA 路径。Jenkins 发布的 SPA 位于 `frontend/dist` |
+| `log` | 日志级别、目录、文件名、文件日志开关、单文件大小和保留份数 |
+| `database` | 当前环境数据库连接。local 留空使用数据目录内的 SQLite |
+| `app.storage_backend`、`s3` | 本地或 S3 兼容存储。local 可额外上传一份译文 |
+| `app.model_provider`、`llm` | 模型适配器默认 `openai_compat`。支持模型地址、密钥、请求预算、并发、熔断和 `auto/text/vision` |
+| `runtime`、`pdf`、`fonts` | 页面并发、快照队列、版面识别及中文字体 |
+
+文件路径以 `backend/` 为基准。UAT 使用随源码发布的 Keycloak CA，PRD 使用目标服务器上 YAML 指定的 CA。站点 HTTPS 证书由 Nginx 管理。修改多数配置项后重启后端。管理员通过界面保存全局模型设置时，服务将结果回写到当前环境的私有 YAML。翻译和视觉角色继承主模型，新任务读取最新设置，运行中的任务使用已有快照。
 
 ## 数据与诊断
 
@@ -348,7 +289,7 @@ npm run dev
 ```text
 data/
 ├── documents.json                 # 文档索引、状态与进度
-├── accounts.sqlite3              # 未配置 DATABASE_URL 时的账户数据库
+├── accounts.sqlite3              # local 的 database.url 留空时使用的账户数据库
 └── docs/{doc_id}/
     ├── source.pdf                 # 原文
     ├── layout.json                # 区块坐标、结构与样式
@@ -388,23 +329,13 @@ data/
 
 ## 测试与验证
 
-Jenkins 构建测试的应用日志写入工作区 `ci-output/backend-test.log`，阶段输出写入 `ci-output/build.log`，均由流水线归档。部署后的服务日志写入 `$HOME/academic-translate/shared/logs/backend.log`；本地启动默认使用 `.runtime/backend.log`。构建时的日志路径不表示服务访问地址或部署目录。
+Jenkins 在流程日志中输出验证及服务状态，并保留上传包。应用文件日志默认写到根目录的 `logs/AcademicTranslate-年月日时分秒.log`，可在 YAML 的 `log` 段调整。
 
-后端测试，在 `backend/` 下运行：
+- 在 `backend/` 执行 `python -m unittest discover -s tests -v`。
+- 在 `frontend/` 执行 `npm run build` 和 `npm run lint`。
+- 接口响应字段变更时，同步核对 `frontend/src/translation/api.ts` 中实际使用的 TypeScript 类型。
 
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-测试覆盖翻译完整性、增量发布、重试隔离、样式策略、段落、目录、命令、字段换行、单行宽度以及图片保护。部分真实 PDF 回归测试依赖本地样本，样本不存在时会跳过。
-
-前端构建，在 `frontend/` 下运行：
-
-```powershell
-npm run build
-```
-
-`frontend/checks/pdf-browser-check.mjs` 提供依赖本地样本和运行中服务的浏览器检查；使用前请核对脚本中的目标文档与运行参数。涉及排版的修改还应渲染目标页，检查截图与最终 PDF 的实际效果。
+本工作区的单测覆盖系统与业务的依赖方向、YAML 配置、SPA、账户权限、术语及文档归属。涉及排版时，使用 `frontend/checks/pdf-browser-check.mjs` 和实际 PDF 样本验证页面渲染与导出效果。
 
 ### 选页解析优化
 
@@ -421,15 +352,6 @@ npm run build
 可查看完整原文、提示词、模型返回内容、失败原因和排版结果，确定内容在哪一步丢失。
 API 密钥与图片二进制内容会脱敏或省略；日志包含文档正文，仅供有服务器访问权限的维护人员排查，随文档删除，不在用户页面公开。
 日志仅对新增翻译任务生成，不补写历史任务。
-
-第 5 页漏译的独立离线回归测试（在 `backend/` 执行，设置 `OPTICAL_RECEIVER_PDF` 为该 PDF 的本地路径）：
-
-```bash
-python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
-```
-
-测试验证 PDF 解析保留整段原文、视觉请求不截断长段落，并用截图中的不完整译文模拟模型响应，验证漏掉 70%、35% 等信息时会被拒绝并进入已有回退流程。测试不调用外部模型；样本不存在时跳过。百分比校验能发现这一类遗漏，不能代替完整的语义审校。
-
 
 ## 适用范围与限制
 
@@ -449,28 +371,28 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 
 | 优先级 | 原问题 | 当前修复与代码证据 | 验证与剩余边界 |
 | --- | --- | --- | --- |
-| P0 | 硬编码服务端凭据与固定预设 | **凭据未改，策略已统一**：[core/config.py](backend/app/core/config.py)、[llm.py](backend/app/services/llm.py) 的凭据保持原状；后续按要求将 DeepSeek 归一化扩展为所有账户强制执行 | 单独保留凭据治理建议；不在本次 P1/P2 范围内 |
-| P1 | 中断任务停留运行态、重复执行与多进程写入 | [TaskRepository/WorkspaceLease](backend/app/services/task_repository.py) + [启动生命周期](backend/app/main.py)；恢复中断态、保留有效已发布页、拒绝重复任务和旧 run_id 写入 | 覆盖中断、无效页、重复执行、旧版本及跨进程锁；不自动续跑模型，不支持多 worker |
+| P0 | 硬编码服务端凭据与固定预设 | **凭据未改，策略已统一**：[core/config.py](backend/app/system/config.py)、[llm.py](backend/app/system/model/client.py) 的凭据保持原状；后续按要求将 DeepSeek 归一化扩展为所有账户强制执行 | 单独保留凭据治理建议；不在本次 P1/P2 范围内 |
+| P1 | 中断任务停留运行态、重复执行与多进程写入 | [TaskRepository/WorkspaceLease](backend/app/translation/services/task_repository.py) + [启动生命周期](backend/app/main.py)；恢复中断态、保留有效已发布页、拒绝重复任务和旧 run_id 写入 | 覆盖中断、无效页、重复执行、旧版本及跨进程锁；不自动续跑模型，不支持多 worker |
 | P1 | 文件、任务及 OSS 发布状态不一致 | 索引/布局/结果使用临时文件、fsync、原子替换；先落盘页与结果再发布索引；启动时校验结果运行版本；对象 pending/active/deleting 状态保留可重试记录 | 写盘失败不破坏上一快照；恢复会保守拒绝未完成发布，不承诺跨存储事务 |
-| P1 | 同步 OSS 阻塞 async 路由 | [UploadCoordinator/FilePublication](backend/app/services/file_publication.py) 分离网络与状态；HTTP/翻译在线程上传，完成后校验 run_id；取消等待仍保护在途上传 | 慢上传时健康请求可响应；上传期间拒绝翻译/删除/重排，失败可重试；S3 完整读回校验仍保留 |
-| P1 | 慢页阻塞与 PDF 争锁不透明 | [page_pipeline.py](backend/app/services/page_pipeline.py) 独立有界预取窗口；[structured_translator.py](backend/app/services/structured_translator.py) 有界单元并发并按原序归并；[pdf_runtime.py](backend/app/services/pdf_runtime.py) 记录锁耗时 | 测试慢首页面、有界预取、顺序发布与取消；保留 PDF 原生锁，尚未引入 PDF 多进程 |
-| P2 | 编排、持久化、发布与校验耦合 | 拆出 TaskRepository、UploadCoordinator、FilePublication、[pdf_validation.py](backend/app/services/pdf_validation.py)；API 不再调用编排器私有文件写入方法 | 静态边界测试 + PDF 回归；编排器仍承担流程控制，算法进一步拆分可渐进进行 |
-| P2 | HTTP、账户表及对象 SQL 混杂 | [api/auth.py](backend/app/api/auth.py)、[account_repository.py](backend/app/services/account_repository.py)、[object_repository.py](backend/app/services/object_repository.py)、[database.py](backend/app/services/database.py) 分离；保留 accounts 兼容入口 | 账户隔离、上传/删除失败和补偿回归；仍统一使用 SQLAlchemy |
-| P2 | 排版与数学模块双向依赖 | 共用术语解析/格式化下沉至 [terms_layout.py](backend/app/services/terms_layout.py) | AST 内部导入无循环检查，术语/数学排版回归 |
-| P2 | 模型能力误判、限流不共享、无限排队 | 全局配置支持 `translation_mode`；[llm.py](backend/app/services/llm.py) 在同事件循环共享限流，分别控制排队和请求预算 | 显式模式覆盖名称推断、跨实例限流、排队超时释放验证；`auto` 与 P0 预设保持兼容 |
-| P2 | 依赖来源不一致、数据库无版本 | 后端依赖统一到 [requirements.txt](backend/requirements.txt)；[schema_migrations.py](backend/app/services/schema_migrations.py) 新增版本 1 基线与不兼容检查 | 全新数据库、旧无版本库保留数据、重复迁移测试；SQLite 已测，MySQL 实际部署仍需验证 |
+| P1 | 同步 OSS 阻塞 async 路由 | [UploadCoordinator/FilePublication](backend/app/translation/services/file_publication.py) 分离网络与状态；HTTP/翻译在线程上传，完成后校验 run_id；取消等待仍保护在途上传 | 慢上传时健康请求可响应；上传期间拒绝翻译/删除/重排，失败可重试；S3 完整读回校验仍保留 |
+| P1 | 慢页阻塞与 PDF 争锁不透明 | [page_pipeline.py](backend/app/translation/services/page_pipeline.py) 独立有界预取窗口；[structured_translator.py](backend/app/translation/services/structured_translator.py) 有界单元并发并按原序归并；[pdf_runtime.py](backend/app/translation/services/pdf_runtime.py) 记录锁耗时 | 测试慢首页面、有界预取、顺序发布与取消；保留 PDF 原生锁，尚未引入 PDF 多进程 |
+| P2 | 编排、持久化、发布与校验耦合 | 拆出 TaskRepository、UploadCoordinator、FilePublication、[pdf_validation.py](backend/app/translation/services/pdf_validation.py)；API 不再调用编排器私有文件写入方法 | 静态边界测试 + PDF 回归；编排器仍承担流程控制，算法进一步拆分可渐进进行 |
+| P2 | HTTP、账户表及对象 SQL 混杂 | [api/auth.py](backend/app/system/auth/dependencies.py)、[account_repository.py](backend/app/system/auth/repository.py)、[object_repository.py](backend/app/system/storage/repository.py)、[database.py](backend/app/system/db/database.py) 分离；保留 accounts 兼容入口 | 账户隔离、上传/删除失败和补偿回归；仍统一使用 SQLAlchemy |
+| P2 | 排版与数学模块双向依赖 | 共用术语解析/格式化下沉至 [terms_layout.py](backend/app/translation/services/terms_layout.py) | AST 内部导入无循环检查，术语/数学排版回归 |
+| P2 | 模型能力误判、限流不共享、无限排队 | 全局配置支持 `translation_mode`；[llm.py](backend/app/system/model/client.py) 在同事件循环共享限流，分别控制排队和请求预算 | 显式模式覆盖名称推断、跨实例限流、排队超时释放验证；`auto` 与 P0 预设保持兼容 |
+| P2 | 依赖来源不一致、数据库无版本 | 后端依赖统一到 [requirements.txt](backend/requirements.txt)；[schema_migrations.py](backend/app/system/db/schema_migrations.py) 新增版本 1 基线与不兼容检查 | 全新数据库、旧无版本库保留数据、重复迁移测试；SQLite 已测，MySQL 实际部署仍需验证 |
 
 建议继续采用模块化单体。当前恢复策略是“保留已发布结果并允许重试”；需要跨机器调度、自动续跑或多进程扩容时，仍应先设计持久队列、租约及数据库任务状态机，并新增 ADR。
 
 ### 数据库升级与验证
 
-在后端工作目录执行 `python -m scripts.migrate_database`，会按环境中的 DATABASE_URL 使用现有数据库；未配置时使用本地 SQLite。首次运行添加 `schema_versions` 并登记版本 1，不删除旧用户/归属/文件数据；缺少所需列或版本高于程序支持范围时拒绝继续。后端首次初始化数据库也执行相同检查。部署前应备份数据库、确认目标连接，再运行迁移；Jenkins 构建阶段仅对隔离 SQLite 执行迁移和测试。
+后端初始化数据库时会检查 schema 版本并应用所需迁移。连接地址来自当前环境的 `database.url`，local 配置留空时使用 SQLite。部署前确认环境及目标数据库。
 
-新增 [架构回归测试](backend/tests/test_architecture.py) 被现有 unittest discovery/CI 自动执行。通用全量测试与前端构建命令保持不变；模型快照测试显式使用自定义 provider，避免把既有 DeepSeek 归一化行为误判为回归。
+[系统与业务边界测试](backend/tests/test_system_and_translation_boundaries.py) 由 unittest 与 Jenkins 自动执行。通用全量测试与前端构建命令保持不变；模型快照测试显式使用自定义 provider，避免把既有 DeepSeek 归一化行为误判为回归。
 
 ### 待确认事项
 
-- **部署状态**：Jenkins/Shell 文件说明仓库具备部署路径，不证明目标主机正在运行本次代码；需要核对部署版本、共享目录和服务状态。
+- **部署状态**：线上版本以 Jenkins 构建记录与目标机 manage.sh status 输出为准。
 - **OSS 连通性**：已有上传逻辑和测试不证明当前环境上传成功；需核对实际 endpoint/bucket、凭据注入、数据库归属记录、bucket 版本控制及网络访问。不要在 README 写入真实密钥。
 - **模型能力与凭据策略**：预设名称不证明服务支持视觉输入；需实测图片请求。
 - **恢复与运维目标**：并发用户数、文档规模、备份周期、恢复时间和存储保留期未形成可验证契约；不能据此承诺水平扩容或故障自动恢复。
@@ -502,15 +424,15 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 
 ### CHG-001 单体架构优化（本地已验收，未部署）
 
-生命周期、页面准备、按序翻译流程与发布拆分到 `backend/app/application/`，排版规划提取到 `services/compose_strategies.py`。新增有序快照、取消收尾、惰性构造与应用关闭管理，保留当前 HTTP 接口、JSON 格式和单 worker 约束。`SNAPSHOT_MAX_PENDING` 默认 32。前端核心 DTO/状态通过 `scripts/generate_contracts.py` 生成，使用后端解释器运行，`--check` 检查漂移。完整验证和已知取舍见 [CHG-001](docs/changes/CHG-001/testing.md)。
+生命周期、页面准备、按序翻译流程与发布拆分到 `backend/app/translation/application/`，排版规划提取到 `services/compose_strategies.py`。新增有序快照、取消收尾、惰性构造与应用关闭管理，保留当前 HTTP 接口、JSON 格式和单 worker 约束。`SNAPSHOT_MAX_PENDING` 默认 32。前端的响应类型和状态映射分别维护在 `translation/api.ts` 与 `translation/documentStatus.ts`。完整验证和已知取舍见 [CHG-001](docs/changes/CHG-001/testing.md)。
 
 ## Keycloak 统一登录（CHG-20261021-017）
 
 生产默认 AUTH_MODE=sso；未配置统一认证时拒绝登录，不自动退回本地密码。
-参考 oidc.env.example 配置同 Realm 的独立 academic-translate Client：
+参考对应环境 YAML 的 oidc 段配置同 Realm 的独立 academic-translate Client：
 授权码+PKCE S256，回调 APP_PUBLIC_URL/api/auth/oidc/callback，
 退出回跳 APP_PUBLIC_URL/api/auth/oidc/logged-out，后台注销 /api/auth/oidc/backchannel-logout。
-生产使用HTTPS9010→回环9011；Nginx模板见 deploy/academic-translate-nginx.conf。
+生产使用HTTPS9010→回环9011；HTTPS 由服务器上的 Nginx 配置管理，该段记录历史发布。
 只信任回环代理，使用公司CA，不关闭TLS验证。回调URI精确匹配，禁用Implicit和Direct Access Grants。
 每个Keycloak身份按issuer+sub创建独立本地资产ID，数据库不再管理其登录密码。
 本地会话最长300秒并受ID Token到期限制；过期通过已有Keycloak会话自动重建。
@@ -518,19 +440,12 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 统一退出可能要求Keycloak确认，并影响同Realm其他系统。
 开发模式须显式 AUTH_MODE=local，禁止将其部署到生产；测试账户隐私用例明确隔离此模式。
 
-用户已授权清空旧账号及全部旧资产：清理不在启动/迁移中自动执行。
-先停止翻译服务，核对独立数据库和DATA_DIR，在backend运行：
-python -m scripts.reset_for_sso --expect-database <database-name> --backup <private-backup-outside-data-dir>
-检查只读统计后加 --apply 执行；工具保存私密数据库、文件和OSS备份，再移除原资产和账号。
-要求数据目录独占锁、无运行任务、无软链接、无外部系统表；不处理版本化OSS bucket。
-备份含敏感资产，应按企业备份保留策略受控保存，禁止提交Git。
-schema v2回滚须使用可识别v2的构建或停机恢复已核对的数据库备份，不能直接用v1程序读v2。
-前端build/lint和后端unittest须使用隔离数据；真实双系统浏览器SSO仍需单独验收。
+历史账户和资产清理记录见 [CHG017](docs/changes/CHG-20261021-017/status.yaml)。
 
 
 ### 统一退出返回门户（CHG019）
 
-SSO 部署须设置 `PORTAL_ALLOWED_ORIGIN` 和 `PORTAL_LOGIN_URL`，见 `oidc.env.example`。前者是受信任的 HTTPS 门户源（无路径），后者必须为同源 `/signin?reauth=1`。缺少或不匹配配置时，新版 SSO 服务启动检查失败；先发布支持该入口的门户，再发布翻译应用。正常单点进入仍不强制输入密码。
+SSO 部署须在 YAML 的 oidc 段设置 `portal_allowed_origin` 和 `portal_login_url`。前者是受信任的 HTTPS 门户源（无路径），后者必须为同源 `/signin?reauth=1`。缺少或不匹配配置时，新版 SSO 服务启动检查失败；先发布支持该入口的门户，再发布翻译应用。正常单点进入仍不强制输入密码。
 
 翻译 Client 独立保留原回调，只设置 `login_theme=enterprise-portal-v1` 复用已安装主题。统一退出完成后经一次性回调进入门户统一登录页，再次认证回门户首页。失败页提供受控重试，不自动回到翻译工作台。Keycloak 可能要求确认注销；登录页出现不代表所有应用会话已撤销，须联调 backchannel。
 

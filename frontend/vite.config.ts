@@ -11,7 +11,7 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:9010',
+        target: `http://127.0.0.1:${process.env.DEV_BACKEND_PORT ?? '9010'}`,
         changeOrigin: false,
       },
     },

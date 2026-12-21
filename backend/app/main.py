@@ -4,34 +4,41 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.api import documents, llm
-from app.api.accounts import router as auth_router, glossary
-from app.api.admin import router as admin_router
-from app.api.oidc import router as oidc_router
-from app.core.config import get_settings
-from app.core.logging_setup import setup_logging
-from app.core.middleware import gateway
-from app.core.request_context import get_request_id
-from app.services.task_repository import DocumentBusy, WorkspaceLease
-
-# BACKEND_LOG selects the CI/service destination; local startup uses .runtime.
-# Configured when the application starts, not while importing route schemas.
-
-settings = get_settings()
-
+from app.translation.api import documents, terminology
+from app.system.model import routes as llm
+from app.system.auth.routes import router as auth_router
+from app.system.admin import router as admin_router
+from app.system.auth.oidc_routes import router as oidc_router
+from app.system.config import get_settings
+from app.system.logging_setup import setup_logging
+from app.system.middleware import gateway
+from app.system.request_context import get_request_id
+from app.translation.services.task_repository import DocumentBusy, WorkspaceLease
 
 @asynccontextmanager
 async def lifespan(app):
+    from app.system.auth.provider import AUTH_PROVIDERS
+    from app.system.model.provider import MODEL_PROVIDERS
+    from app.system.storage.provider import STORAGE_PROVIDERS
+
+    settings = get_settings()
     setup_logging()
+    AUTH_PROVIDERS.require(settings.auth_mode)
+    MODEL_PROVIDERS.require(settings.model_provider)
+    STORAGE_PROVIDERS.require(settings.storage_backend)
     if settings.auth_mode == 'sso' and settings.oidc_client_id:
-        from app.core.config import portal_login_url
+        from app.system.config import portal_login_url
         portal_login_url(settings)
     lease = WorkspaceLease(settings.data_dir)
     lease.acquire()
     try:
-        from app.services.accounts import global_model_config
-        from app.services.blocking import run_blocking
-        await run_blocking(global_model_config)
+        from app.system.model.config import load_model_config
+        from app.system.blocking import run_blocking
+        from app.system.db.database import engine
+        from app.system.yaml_config import current_profile
+        await run_blocking(load_model_config)
+        if current_profile() != "local":
+            await run_blocking(engine)
         # Reload only after gaining the writer lease, then reconcile interrupted work.
         agent = documents.document_agent.resolve() if hasattr(documents.document_agent, "resolve") else documents.document_agent
         app.state.document_agent = agent
@@ -77,7 +84,7 @@ async def unhandled_error(request: Request, exc: Exception):
 
 app.include_router(oidc_router)
 app.include_router(auth_router)
-app.include_router(glossary)
+app.include_router(terminology.router)
 app.include_router(documents.router)
 app.include_router(llm.router)
 app.include_router(admin_router)

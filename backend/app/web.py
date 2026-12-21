@@ -1,9 +1,9 @@
 """Production entry point: API and prebuilt SPA on one port."""
 import os
-from pathlib import Path
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 from app.main import app
+from app.system.config import get_settings
 
 
 class SPAFiles(StaticFiles):
@@ -21,5 +21,6 @@ class SPAFiles(StaticFiles):
             raise
 
 
-static_dir = Path(os.environ['FRONTEND_DIST'])
+settings = get_settings()
+static_dir = settings.config_path(settings.frontend_dist or '../frontend/dist')
 app.mount('/', SPAFiles(directory=static_dir, html=True), name='frontend')

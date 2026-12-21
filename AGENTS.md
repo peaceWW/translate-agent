@@ -7,6 +7,9 @@
 - 业务规则读 [BUSINESS](docs/business/BUSINESS.md)；模块和接口读 [ARCHITECTURE](docs/architecture/ARCHITECTURE.md)；测试读 [TESTING](docs/testing/TESTING.md)；部署读 [运行手册](docs/operations/OPERATIONS.md)。
 - 技能选择读 [清单](docs/skill-management/installed-skills.md)、catalog.yaml、routing.yaml。用户级技能并不随仓库分发；实际执行前确认技能可用并阅读依赖规范。
 - 保持 API 认证与归属校验、服务层仓储边界、任务运行版本和页面发布一致性；不绕过 PDF 内容保护与 QA。
+- 系统能力放在 `backend/app/system/`，文档、术语及 PDF 翻译放在 `backend/app/translation/`。系统包不依赖翻译包。前端按 `shell/`、`system/`、`translation/` 维护。新增模块先核对 README 的职责表。
+- 独立脚本集中在根目录 `scripts/`。
+- 应用 YAML 共用 `backend/`。`application.defaults.yml` 维护配置说明和本地默认值；`application-<环境>.yml` 是该环境的私有运行配置，由 Git 忽略。
 - 修改后按影响执行后端 unittest、前端 build/lint；只发现命令不代表已经验证。不要为文档初始化启动服务、迁移数据库或部署。
 - 需求→产品→研发→测试→归档→交付；按授权推进，必要确认沿用已有证据，不重复询问。小改动可以裁剪文档，须记录理由与替代验证。
 - 业务、架构、长期测试各一份主文档；变更过程和运行日志进入 changes。已生效变更归档时增量同步长期文档。

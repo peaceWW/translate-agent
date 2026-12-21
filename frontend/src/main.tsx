@@ -1,14 +1,14 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
-import App from './App'
-import Auth from './Auth'
-import TermsPage from './pages/TermsPage'
+import App from './shell/App'
+import Auth from './system/Auth'
+import TermsPage from './translation/pages/TermsPage'
 import './index.css'
-import HistoryPage from './pages/HistoryPage'
-import HomePage from './pages/HomePage'
-import ModelsPage from './pages/ModelsPage'
-import TranslatePage from './pages/TranslatePage'
+import HistoryPage from './translation/pages/HistoryPage'
+import HomePage from './translation/pages/HomePage'
+import ModelsPage from './system/ModelsPage'
+import TranslatePage from './translation/pages/TranslatePage'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
