@@ -65,16 +65,16 @@ log:
 # -----------------------------------------------------------------------------
 oidc:
   # Keycloak Realm 的 issuer，例如 https://id.example.com/realms/company
-  issuer_uri: ""
+  issuer_uri: "https://10.1.5.220:8443/realms/enterprise-portal"
 
   # 本应用在 Keycloak 中的 Client ID。
-  client_id: academic-translate
+  client_id: "academic-translate-prd"
 
   # 本应用在 Keycloak 中的 Client Secret。请填写 PRD 环境实际值。
-  client_secret: ""
+  client_secret: "N7K7X8c1KHmFEiIJdtRtyQBiMejoauTyX08KOqC77HVWIoeCNvhi4cLGYEP3qUku1LwGxcbrkYcke3mz0ZW7aZ"
 
   # 浏览器访问本应用的 HTTPS 地址，用于拼接 OIDC 回调。
-  app_public_url: ""
+  app_public_url: "https://10.1.5.220:9010"
 
   # 本地会话最长有效秒数，范围 30–300。实际还会受 ID Token 到期时间限制。
   session_seconds: 300

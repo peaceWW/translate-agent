@@ -64,13 +64,13 @@ log:
 # -----------------------------------------------------------------------------
 oidc:
   # Keycloak Realm 的 issuer，例如 https://id.example.com/realms/company
-  issuer_uri: ""
+  issuer_uri: "https://192.168.21.121:8443/realms/enterprise-portal"
 
   # 本应用在 Keycloak 中的 Client ID。
   client_id: academic-translate
 
   # 本应用在 Keycloak 中的 Client Secret。请填写 UAT 环境实际值。
-  client_secret: ""
+  client_secret: "xiX8jfjkRrB0gLMBXT2ZRneBTcuJbv0DhE80RX60iXbusuqnrnf7Ca4eYQt3J5li0DrE1MylLSCvgnqZ1Bab5k"
 
   # 浏览器访问本应用的 HTTPS 地址，用于拼接 OIDC 回调。
   app_public_url: https://192.168.21.121:9010
