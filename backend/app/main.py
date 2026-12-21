@@ -1,17 +1,23 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.api import documents, llm
+from app.api.accounts import router as auth_router, glossary
+from app.api.admin import router as admin_router
+from app.api.oidc import router as oidc_router
 from app.core.config import get_settings
 from app.core.logging_setup import setup_logging
+from app.core.middleware import gateway
+from app.core.request_context import get_request_id
+from app.services.task_repository import DocumentBusy, WorkspaceLease
 
 # BACKEND_LOG selects the CI/service destination; local startup uses .runtime.
 # Configured when the application starts, not while importing route schemas.
 
 settings = get_settings()
-
-from contextlib import asynccontextmanager
-from app.services.task_repository import WorkspaceLease, DocumentBusy
 
 
 @asynccontextmanager
@@ -46,36 +52,35 @@ app = FastAPI(
     description="版面保真 + 内容保真的专业学术论文翻译智能体",
     version="0.1.0",
 )
+app.middleware("http")(gateway)
+
 
 @app.exception_handler(DocumentBusy)
 async def document_busy(request, exc):
-    return JSONResponse({'detail': str(exc)}, status_code=409)
-
-
-# Same-origin session cookies protect previews/downloads as well as JSON APIs.
-from fastapi import Request
-from fastapi.responses import JSONResponse
-from urllib.parse import urlsplit
-from app.api.accounts import router as auth_router, glossary
-
-@app.middleware('http')
-async def privacy_headers(request: Request, call_next):
-    if request.url.path.startswith('/api/') and request.method not in {'GET','HEAD','OPTIONS'} and request.url.path != '/api/auth/oidc/backchannel-logout':
-        origin = request.headers.get('origin')
-        if request.headers.get('sec-fetch-site') == 'cross-site' or (origin and urlsplit(origin).netloc != request.headers.get('host')):
-            return JSONResponse({'detail':'不允许跨站请求'}, status_code=403)
-    response = await call_next(request)
-    if request.url.path.startswith('/api/'):
-        response.headers['Cache-Control'] = 'no-store, private'
+    response = JSONResponse({'detail': str(exc)}, status_code=409)
+    request_id = getattr(request.state, "request_id", "") or get_request_id()
+    if request_id:
+        response.headers["X-Request-Id"] = request_id
     return response
 
-from app.api.oidc import router as oidc_router
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    if isinstance(exc, (HTTPException, RequestValidationError)):
+        raise exc
+    response = JSONResponse({'detail': '服务暂时不可用'}, status_code=500)
+    request_id = getattr(request.state, "request_id", "") or get_request_id()
+    if request_id:
+        response.headers["X-Request-Id"] = request_id
+    return response
+
+
 app.include_router(oidc_router)
 app.include_router(auth_router)
 app.include_router(glossary)
-
 app.include_router(documents.router)
 app.include_router(llm.router)
+app.include_router(admin_router)
 
 
 @app.get("/api/health")

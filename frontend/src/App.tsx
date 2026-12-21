@@ -8,8 +8,7 @@ import { useAccount } from './Auth'
 const navItems = [
   { to: '/translate', label: '翻译列表' },
   { to: '/history', label: '历史记录' },
-  { to: '/terms', label: '我的术语库' }
-  // { to: '/models', label: '模型配置' },
+  { to: '/terms', label: '我的术语库' },
 ]
 
 function useModelHealth() {
@@ -71,6 +70,11 @@ export default function App() {
               {item.label}
             </NavLink>
           ))}
+          {user.role === 'admin' && (
+            <NavLink end to="/models" className={({ isActive }) => (isActive ? 'nav-item active' : 'nav-item')}>
+              模型配置
+            </NavLink>
+          )}
           {documentTab && <NavLink to={documentTab.to} end title={documentTab.label}
             className={({ isActive }) => `nav-item document-tab${isActive ? ' active' : ''}`}>
             <span className="document-tab-label">文档详情 · {documentTab.label}</span>

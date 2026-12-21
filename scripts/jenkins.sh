@@ -138,7 +138,7 @@ build() (
     (cd backend && "$python" -m unittest discover -s tests -v)
     (cd frontend && npm ci && npm run build)
     # Explicit allowlist: no API keys, source PDFs, runtime data or virtualenvs.
-    tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/scripts backend/requirements.txt frontend/dist scripts/jenkins.sh scripts/service.sh
+    tar --exclude=__pycache__ --exclude='*.pyc' -czf ci-output/academic-translate.tar.gz backend/app backend/scripts backend/requirements.txt frontend/dist scripts/jenkins.sh manage.sh
     (cd ci-output && sha256sum academic-translate.tar.gz > academic-translate.sha256)
     log '构建、测试、打包完成'
 )
@@ -195,9 +195,10 @@ deploy() {
     ln -s "$APP_HOME/shared/.venv" "$release/.venv"
     # Probe a real Chinese glyph using both configured fonts before switching.
     (cd "$release/backend" && DATA_DIR="$APP_HOME/shared/data" "$release/.venv/bin/python" -c 'from app.services.pdf_fonts import _measurement_font; assert all(_measurement_font(b,p).has_glyph(ord("中")) for p in ("yahei","simsun") for b in (False,True))')
-    install -m 750 "$release/scripts/service.sh" "$APP_HOME/.service-$$"
-    mv -Tf "$APP_HOME/.service-$$" "$APP_HOME/service.sh"
-    control() { "$APP_HOME/service.sh" --locked "$1"; }
+    install -m 750 "$release/manage.sh" "$APP_HOME/.manage-$$"
+    mv -Tf "$APP_HOME/.manage-$$" "$APP_HOME/manage.sh"
+    rm -f "$APP_HOME/service.sh"
+    control() { "$APP_HOME/manage.sh" --locked "$1"; }
     was_running=false
     if control status; then
         was_running=true

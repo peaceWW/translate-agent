@@ -16,10 +16,26 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 _ATTR_CONFIGURED = "_academic_translate_logging_configured"
+LOG_FORMAT = "%(asctime)s | %(filename)s | %(lineno)d [%(levelname)s] : %(message)s"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
+
+def build_formatter() -> logging.Formatter:
+    """``时间戳 | 文件 | 行号 [LEVEL] : 消息``"""
+    return logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
+
+
+def apply_log_format(formatter: logging.Formatter | None = None) -> None:
+    """Restyle uvicorn handlers that already exist so they match application logs."""
+    formatter = formatter or build_formatter()
+    for name in _UVICORN_LOGGERS:
+        for handler in logging.getLogger(name).handlers:
+            handler.setFormatter(formatter)
 
 
 def default_log_path() -> Path:
-    """``<repo>/.runtime/backend.log`` — matches ``scripts/common.ps1`` Get-LogFile backend."""
+    """``<repo>/.runtime/backend.log`` — matches manage.bat / manage.sh log path."""
     # backend/app/core/logging_setup.py → parents[3] = repo root
     repo_root = Path(__file__).resolve().parents[3]
     return repo_root / ".runtime" / "backend.log"
@@ -32,13 +48,10 @@ def setup_logging(log_path: Path | None = None) -> Path:
     resolved = str(path.resolve())
 
     app_logger = logging.getLogger("app")
+    formatter = build_formatter()
+    apply_log_format(formatter)
     if getattr(app_logger, _ATTR_CONFIGURED, False):
         return path
-
-    formatter = logging.Formatter(
-        fmt="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
 
     # stderr first — under scripts/start this is redirected to backend.log.
     has_stream = any(
@@ -77,6 +90,8 @@ def setup_logging(log_path: Path | None = None) -> Path:
     app_logger.setLevel(logging.INFO)
     # Keep records on the ``app`` tree — uvicorn has its own handlers.
     app_logger.propagate = False
+    access_logger = logging.getLogger("app.access")
+    access_logger.setLevel(logging.INFO)
     setattr(app_logger, _ATTR_CONFIGURED, True)
 
     if file_error is None and any(isinstance(h, logging.FileHandler) for h in app_logger.handlers):

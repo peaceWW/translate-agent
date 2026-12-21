@@ -11,6 +11,8 @@ class Settings(BaseSettings):
 
     # Production defaults to SSO and fails closed until OIDC is configured.
     auth_mode: str = Field(default="sso", pattern="^(sso|local)$")
+    # Comma-separated local usernames or user ids. Empty means no in-app admin.
+    admin_usernames: str = ""
     oidc_issuer_uri: str = ""
     oidc_client_id: str = ""
     oidc_client_secret: str = ""

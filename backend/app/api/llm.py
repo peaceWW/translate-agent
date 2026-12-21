@@ -1,8 +1,8 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from app.models.schemas import LLMConfig
 from app.services.llm import LLMService
-from app.api.auth import current_user
-from app.services.accounts import global_model_config
+from app.api.auth import current_user, require_admin
+from app.services.accounts import global_model_config, save_global_model_config
 from app.services.blocking import run_blocking
 
 router = APIRouter(prefix='/api/llm', tags=['models'], dependencies=[Depends(current_user)])
@@ -33,6 +33,15 @@ async def model_health(force: bool = False):
 @router.get('/config/raw', deprecated=True)
 def get_config():
     return mask_config(global_model_config())
+
+
+@router.put('/config')
+def update_config(body: LLMConfig, user=Depends(require_admin)):
+    try:
+        saved = save_global_model_config(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return mask_config(saved)
 
 
 @router.post('/test')
