@@ -44,7 +44,7 @@
 | 启动与部署 | Windows PowerShell/bat；Linux Jenkins + Shell + Uvicorn；生产 FastAPI 同端口托管构建后的 SPA |
 | 验证 | Python unittest、前端 TypeScript/Vite 构建、依赖样本和服务的浏览器检查脚本 |
 
-`backend/requirements.txt` 是后端直接依赖的唯一来源；根目录 `pyproject.toml` 动态读取该文件，`uv.lock` 已同步。可以沿用 requirements 安装，也可在根目录使用 `uv sync --locked`（此时解释器位于根目录 `.venv`，Windows 管理脚本仍使用 `backend/.venv`）。当前无 Redis、独立持久任务队列或微服务部署。
+`backend/requirements.txt` 是后端直接依赖的唯一来源。本地安装使用 `manage.bat setup` 或 `manage.sh setup`，解释器位于 `backend/.venv`。当前无 Redis、独立持久任务队列或微服务部署。
 
 ## 项目架构（当前实现）
 
@@ -187,7 +187,8 @@ Translate-Agent/
 ├── frontend/
 │   ├── src/                 # React 页面、阅读组件、API 与样式
 │   └── checks/              # 浏览器检查脚本
-├── scripts/                 # Windows 管理脚本与 Linux Jenkins 构建部署
+├── scripts/                 # Jenkins 构建部署与契约生成
+├── manage.sh
 ├── deploy/                  # Nginx 代理模板
 ├── Jenkinsfile              # 构建、测试、归档、部署流水线
 ├── docs/                    # 设计方案与问题修复记录
@@ -219,7 +220,7 @@ flowchart LR
 
 开发入口为 `app.main:app`，前端另起 Vite；生产入口为 [app.web](backend/app/web.py)，使用 `FRONTEND_DIST` 托管前端构建产物。`vite preview` 未配置 API 代理，不能直接替代上述完整启动方式。
 
-[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验。UAT 与 PRD 都用对应 SSH 凭据上传发布包：UAT 为 `wuzhiyuan@192.168.21.121:/software_team/app/academic-translate`，PRD 为 `webmaster@10.1.5.220:/home/webmaster/app/academic-translate`。目标机只解压本次构建、切换 `current` 并用 `service.sh` 拉起进程，不安装 systemd，也不做开机自启或启动后健康自检。进程没有启动时恢复上一版代码。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。进程控制见 [service.sh](scripts/service.sh)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
+[部署脚本](scripts/jenkins.sh)执行依赖安装、中文字体检查、后端测试、`npm ci`/构建及发布包校验。UAT 与 PRD 都用对应 SSH 凭据上传发布包：UAT 为 `wuzhiyuan@192.168.21.121:/software_team/app/academic-translate`，PRD 为 `webmaster@10.1.5.220:/home/webmaster/app/academic-translate`。目标机只解压本次构建、切换 `current` 并用 `manage.sh` 拉起进程，不安装 systemd，也不做开机自启或启动后健康自检。进程没有启动时恢复上一版代码。持久数据与配置位于 `shared/`；回滚代码不等于回滚数据库或任务文件。进程控制见 [manage.sh](manage.sh)。不要通过增加 Uvicorn worker 数量扩容当前共享 JSON 状态的实现。
 
 #### Jenkins 首次发布准备
 
@@ -236,24 +237,30 @@ flowchart LR
 2. 管理员备份数据库和应用数据，暂停旧服务写入，核对 shared 中配置、证书、数据及绝对路径。处理旧 current 链接和 deploy.lock 的属主。不要将指向 /data/jenkins 的链接作为回滚版本。核对数据库版本兼容性后再切换。
 3. 在目标应用目录准备 releases、shared/{data,logs,fonts} 和 shared/backend.env，部署用户须可写目录并可读配置。限制应用目录权限为 0750，配置文件为 0600。禁止共享可写的应用根目录。
 4. 确认目标机可用 nohup、setsid、flock 以及中文字体。UAT 监听 127.0.0.1:9011，PRD 监听 127.0.0.1:9012，Nginx 代理到对应端口。迁移前停用旧的 systemd 服务，避免争用端口。发布不会再安装或启用开机启动。
-5. 首次部署后，在应用根目录执行 `./service.sh status`、`./service.sh start`、`./service.sh stop` 或 `./service.sh restart`。使用部署用户操作，无需 sudo。进程信息保存在 shared/backend.pid，启动日志在 shared/logs/uvicorn.log。服务器重启或进程异常退出后需手动启动或重新发布。
+5. 首次部署后，在应用根目录执行 `./manage.sh status`、`./manage.sh start`、`./manage.sh stop` 或 `./manage.sh restart`。使用部署用户操作，无需 sudo。进程信息保存在 shared/backend.pid，启动日志在 shared/logs/uvicorn.log。服务器重启或进程异常退出后需手动启动或重新发布。
 
 
 ### 环境准备
 
-- Python 3.13（根目录 `pyproject.toml` 声明 `>=3.13`）；后端依赖以 `backend/requirements.txt` 为准。
+- Python 3.13；后端依赖以 `backend/requirements.txt` 为准。
 - Node.js 20.19+（20.x）或 22.12+；当前 Vite 包的要求为 `^20.19.0 || >=22.12.0`。
 - 可访问的模型服务；视觉翻译需要模型支持图片输入。
 - 中文字体：当前字体处理优先查找 Windows 字体，可使用微软雅黑或宋体配置。其他系统需自行准备字体并验证排版效果。
 
 ### Windows 项目管理脚本
 
-在项目根目录执行：
+在项目根目录执行。Windows 使用 `manage.bat`，Linux 使用 `manage.sh`：
 
 ```bat
 manage.bat setup
 manage.bat start
 manage.bat status
+```
+
+```bash
+./manage.sh setup
+./manage.sh start
+./manage.sh status
 ```
 
 停止或重启：
@@ -264,7 +271,7 @@ manage.bat restart
 manage.bat restart backend
 ```
 
-PowerShell 也可执行 `.\scripts\manage.ps1 start`。详细说明见 本地项目管理脚本（本地文档：`docs/本地项目管理脚本.md`）。
+本地启停只使用 `manage.bat` 或 `manage.sh`。
 
 - 前端：<http://127.0.0.1:5173>
 - API 文档：<http://127.0.0.1:9010/docs>
@@ -373,6 +380,8 @@ data/
 | `POST` | `/api/documents/{id}/blocks/{source_id}/retranslate` | 维护用途：区块重译或手动替换 |
 | `POST` | `/api/documents/chat` | 文档问答接口，当前主界面未提供入口 |
 | `GET` | `/api/llm/config` | 查询脱敏的全局模型配置 |
+| `PUT` | `/api/llm/config` | 管理员更新全局模型配置；密钥留空或 `****` 时保持原值 |
+| `GET` | `/api/admin/diagnostics` | 管理员查看脱敏后的最近运行日志 |
 | `POST` | `/api/llm/test` | 测试模型连接 |
 
 请求体和完整接口定义以运行中的 `/docs` 为准。个人术语管理接口为 `/api/terminology`，详见上方个人空间说明。
@@ -449,7 +458,7 @@ python -m unittest discover -s tests -p test_optical_page5_coverage.py -v
 | P2 | HTTP、账户表及对象 SQL 混杂 | [api/auth.py](backend/app/api/auth.py)、[account_repository.py](backend/app/services/account_repository.py)、[object_repository.py](backend/app/services/object_repository.py)、[database.py](backend/app/services/database.py) 分离；保留 accounts 兼容入口 | 账户隔离、上传/删除失败和补偿回归；仍统一使用 SQLAlchemy |
 | P2 | 排版与数学模块双向依赖 | 共用术语解析/格式化下沉至 [terms_layout.py](backend/app/services/terms_layout.py) | AST 内部导入无循环检查，术语/数学排版回归 |
 | P2 | 模型能力误判、限流不共享、无限排队 | 全局配置支持 `translation_mode`；[llm.py](backend/app/services/llm.py) 在同事件循环共享限流，分别控制排队和请求预算 | 显式模式覆盖名称推断、跨实例限流、排队超时释放验证；`auto` 与 P0 预设保持兼容 |
-| P2 | 依赖来源不一致、数据库无版本 | 根 pyproject 动态读取 requirements，uv.lock 同步；[schema_migrations.py](backend/app/services/schema_migrations.py) 新增版本 1 基线与不兼容检查 | wheel 构建、全新数据库、旧无版本库保留数据、重复迁移测试；SQLite 已测，MySQL 实际部署仍需验证 |
+| P2 | 依赖来源不一致、数据库无版本 | 后端依赖统一到 [requirements.txt](backend/requirements.txt)；[schema_migrations.py](backend/app/services/schema_migrations.py) 新增版本 1 基线与不兼容检查 | 全新数据库、旧无版本库保留数据、重复迁移测试；SQLite 已测，MySQL 实际部署仍需验证 |
 
 建议继续采用模块化单体。当前恢复策略是“保留已发布结果并允许重试”；需要跨机器调度、自动续跑或多进程扩容时，仍应先设计持久队列、租约及数据库任务状态机，并新增 ADR。
 

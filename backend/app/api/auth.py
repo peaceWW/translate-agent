@@ -32,3 +32,10 @@ def document_access(request: Request):
     if doc_id:
         require_owner(user['id'], doc_id)
     return user
+
+
+def require_admin(request: Request):
+    user = current_user(request)
+    if user.get('role') != 'admin':
+        raise HTTPException(403, '需要管理员权限')
+    return user

@@ -63,6 +63,10 @@ class AccountRepository:
         with self.engine().connect() as db:
             return db.execute(select(global_config.c.value).where(global_config.c.id == 1)).scalar_one()
 
+    def save_model_config(self, value):
+        with self.engine().begin() as db:
+            db.execute(update(global_config).where(global_config.c.id == 1).values(value=value))
+
     def list_terms(self, user_id):
         with self.engine().connect() as db:
             return [dict(r) for r in db.execute(select(terms.c.id, terms.c.term)

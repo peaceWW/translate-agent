@@ -15,8 +15,39 @@ def password_hash(password, salt=None):
     return salt + ':' + digest
 
 
+def admin_identities():
+    from app.core.config import get_settings
+    raw = get_settings().admin_usernames
+    return {item.strip().lower() for item in raw.split(',') if item.strip()}
+
+
+def is_admin(row):
+    names = admin_identities()
+    if not names or not row:
+        return False
+    return row.get('username', '').lower() in names or row.get('id', '').lower() in names
+
+
 def public_user(row):
-    return {k: row[k] for k in ('id', 'username', 'display_name')}
+    user = {k: row[k] for k in ('id', 'username', 'display_name')}
+    user['role'] = 'admin' if is_admin(row) else 'user'
+    return user
+
+
+def save_global_model_config(payload):
+    from app.models.schemas import LLMConfig
+    current = global_model_config()
+    incoming = payload if isinstance(payload, LLMConfig) else LLMConfig.model_validate(payload)
+    updates = incoming.model_dump()
+    for field in ('api_key', 'translation_api_key', 'vision_api_key'):
+        value = str(updates.get(field) or '')
+        if not value or value == '****':
+            updates[field] = getattr(current, field)
+    saved = LLMConfig.model_validate(updates)
+    if not saved.model.strip() or not saved.base_url.strip():
+        raise ValueError('Missing global model or endpoint')
+    repository().save_model_config(saved.model_dump_json())
+    return global_model_config()
 
 
 def term_snapshot(user_id):

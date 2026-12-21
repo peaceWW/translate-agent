@@ -81,9 +81,10 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(self.a.post('/api/auth/login',json={'username':'alice','password':'testing-secret-123'}).status_code,200)
 
     def test_rejected_personal_keys_and_password_not_plaintext(self):
-        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,405)
+        self.assertEqual(self.a.put('/api/llm/config',json={'api_key':'private-a-secret'}).status_code,403)
         self.assertEqual(self.a.get('/api/llm/config').json()['api_key'],'')
         self.assertNotIn('private-a-secret',self.b.get('/api/llm/config/raw').text)
+        self.assertEqual(self.a.get('/api/admin/diagnostics').status_code,403)
         with self.db.connect() as db:
             self.assertNotIn('testing-secret',db.execute(select(accounts.users.c.password)).scalar())
 

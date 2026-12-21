@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { request } from './api'
 
-type User = { id: string; username: string; display_name: string }
+type User = { id: string; username: string; display_name: string; role?: 'admin' | 'user' }
 type AuthConfig = { mode: 'sso' | 'local'; login_url: string }
 const Context = createContext<{ user: User; logout: () => void }>({ user: { id: '', username: '', display_name: '' }, logout: () => {} })
 export const useAccount = () => useContext(Context)

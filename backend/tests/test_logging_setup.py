@@ -56,6 +56,10 @@ class LoggingSetupTests(unittest.TestCase):
                 self.assertIn("应用日志已写入", text)
                 self.assertIn("排版判定 page=1", text)
                 self.assertIn("element=toc", text)
+                self.assertRegex(
+                    text,
+                    r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| test_logging_setup\.py \| \d+ \[INFO\] : 排版判定 page=1",
+                )
             finally:
                 _reset_app_logger()
 

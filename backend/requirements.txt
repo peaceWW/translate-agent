@@ -5,15 +5,15 @@ pydantic==2.10.4
 pydantic-settings==2.7.0
 httpx==0.28.1
 Authlib==1.9.1
+joserfc==1.7.7
 pymupdf==1.25.1
 pillow==11.1.0
 openai==1.58.1
 aiofiles==24.1.0
 python-dotenv==1.0.1
+PyYAML==6.0.2
 numpy==2.2.1
-
 matplotlib==3.10.8
-
 SQLAlchemy==2.0.36
 PyMySQL==1.1.1
 boto3==1.35.99

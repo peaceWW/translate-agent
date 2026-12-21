@@ -91,6 +91,19 @@ export const api = {
     }),
 
   getPublicConfig: () => request<LLMConfig>('/api/llm/config'),
+  saveConfig: (body: LLMConfig) => request<LLMConfig>('/api/llm/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }),
+  diagnostics: () => request<{
+    auth_mode: string
+    storage_backend: string
+    model: string
+    base_url: string
+    log_path: string
+    recent_logs: string[]
+  }>('/api/admin/diagnostics'),
 
   modelHealth: (force = false) =>
     request<ModelHealth>(`/api/llm/health${force ? '?force=1' : ''}`),
