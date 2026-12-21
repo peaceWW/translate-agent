@@ -219,7 +219,7 @@ pdf:
 # Linux 部署请指向 Noto CJK 文件。部署脚本也会自动探测系统字体。
 # -----------------------------------------------------------------------------
 fonts:
-  cjk_sans_regular: ""
-  cjk_sans_bold: ""
+  cjk_sans_regular: "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"
+  cjk_sans_bold: "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc"
   cjk_serif_regular: ""
   cjk_serif_bold: ""
