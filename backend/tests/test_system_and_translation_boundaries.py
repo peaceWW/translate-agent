@@ -14,6 +14,8 @@ from app.system.config import get_settings
 from app.system.db.database import _engine
 from app.system.storage.provider import LocalObjectStore
 from app.system.yaml_config import BACKEND_DIR, YAML_FIELDS, config_file_path, save_llm_yaml
+from app.translation.services.compose_strategies import _canonical_glyph_text
+from app.translation.services.pdf_composer import PDFComposerService
 
 
 class ProjectBoundaryTests(unittest.TestCase):
@@ -158,3 +160,60 @@ class TranslationEntryPointTests(unittest.TestCase):
                         _engine().dispose()
                     _engine.cache_clear()
                     get_settings.cache_clear()
+
+
+class ComposeGlyphEquivalenceTests(unittest.TestCase):
+    def test_two_em_dash_ligature_matches_translation_dashes(self):
+        expected = "摘要——本文介绍接收机。"
+        extracted = "摘要⸺本文介绍接收机。"
+        self.assertFalse(PDFComposerService._contains_text(expected, extracted))
+        self.assertTrue(
+            PDFComposerService._contains_text(
+                _canonical_glyph_text(expected),
+                _canonical_glyph_text(extracted),
+            )
+        )
+
+    def test_three_em_dash_ligature_matches_translation_dashes(self):
+        expected = "说明———补充"
+        extracted = "说明⸻补充"
+        self.assertTrue(
+            PDFComposerService._contains_text(
+                _canonical_glyph_text(expected),
+                _canonical_glyph_text(extracted),
+            )
+        )
+
+    def test_missing_dash_still_fails(self):
+        expected = "摘要——本文介绍接收机。"
+        extracted = "摘要本文介绍接收机。"
+        self.assertFalse(
+            PDFComposerService._contains_text(
+                _canonical_glyph_text(expected),
+                _canonical_glyph_text(extracted),
+            )
+        )
+
+
+class ListRefreshRuntimeTests(unittest.TestCase):
+    def test_pdf_work_runs_on_dedicated_thread(self):
+        import asyncio
+        from threading import current_thread
+        from app.translation.services.pdf_runtime import run_pdf, yield_pdf_thread
+
+        yield_pdf_thread()
+        name = asyncio.run(run_pdf(current_thread))
+        self.assertTrue(name.name.startswith("pdf-runtime"), name.name)
+
+    def test_list_and_preview_routes_are_async(self):
+        source = (BACKEND_DIR / "app" / "translation" / "api" / "documents.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        functions = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        self.assertIsInstance(functions["list_documents"], ast.AsyncFunctionDef)
+        self.assertIsInstance(functions["preview_page"], ast.AsyncFunctionDef)
+        preview = ast.get_source_segment(source, functions["preview_page"]) or ""
+        self.assertIn("await run_pdf(_render_page", preview)
