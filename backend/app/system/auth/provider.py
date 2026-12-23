@@ -45,6 +45,22 @@ class SsoAuthProvider(SessionAuthProvider):
         return super().resolve_user(request)
 
 
+class SingleUserAuthProvider:
+    """Single-machine mode: no login, every request is the same local operator.
+
+    Only ``local`` (standalone) profiles may select it; deployed profiles are
+    rejected by app.serve.check_deployment. Document ownership is not enforced,
+    so files left by earlier account-based runs stay readable.
+    """
+
+    mode = "none"
+    enforces_ownership = False
+    SINGLE_USER = {"id": "local", "username": "local", "display_name": "本机用户", "role": "admin"}
+
+    def resolve_user(self, request: Request):
+        return dict(self.SINGLE_USER)
+
+
 def register_auth_provider(name: str, factory):
     return AUTH_PROVIDERS.register(name, factory)
 
@@ -56,5 +72,11 @@ def get_auth_provider(settings=None):
     return AUTH_PROVIDERS.create(settings.auth_mode)
 
 
+def ownership_enforced(settings=None):
+    """Single-machine mode has one operator, so per-user document scoping is off."""
+    return getattr(get_auth_provider(settings), "enforces_ownership", True)
+
+
 register_auth_provider("local", SessionAuthProvider)
 register_auth_provider("sso", SsoAuthProvider)
+register_auth_provider("none", SingleUserAuthProvider)

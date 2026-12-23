@@ -19,6 +19,7 @@ from app.translation.services.pdf_composer import LAYOUT_VERSION
 from app.translation.schemas import ChatRequest, TranslateRequest
 
 from app.system.auth.dependencies import current_user
+from app.system.auth.provider import ownership_enforced
 from app.translation.api.access import document_access, require_owner
 from app.system.db.database import engine
 from app.translation.services.user_documents import UserDocumentsRepository
@@ -43,6 +44,9 @@ async def upload_document(request: Request, file: UploadFile = File(...)):
 
 @router.get("")
 async def list_documents(request: Request):
+    # Single-machine mode shows every document; account isolation only applies to login modes.
+    if not ownership_enforced():
+        return document_agent.list_docs()
     ids = await run_blocking(UserDocumentsRepository(engine).document_ids, current_user(request)['id'])
     return [m for m in document_agent.list_docs() if m.doc_id in ids]
 
@@ -169,7 +173,8 @@ async def retranslate_block(doc_id: str, source_id: str, body: RetranslateBody, 
 
 @router.post("/chat")
 async def chat(req: ChatRequest, request: Request):
-    await run_blocking(require_owner, current_user(request)['id'], req.doc_id)
+    if ownership_enforced():
+        await run_blocking(require_owner, current_user(request)['id'], req.doc_id)
     if not document_agent.get_meta(req.doc_id):
         raise HTTPException(404, "文档不存在")
     return await document_agent.chat(req, config=await run_blocking(load_model_config))

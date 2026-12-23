@@ -1,4 +1,5 @@
-# 通用配置字段和无凭据的 local 默认值。相对路径以本文件所在的 backend/ 为基准。
+# 通用配置字段和无凭据的单机默认值。相对路径以本文件所在的 backend/ 为基准。
+# 单机版本只依赖 SQLite、本地文件和一个兼容 OpenAI 接口的模型服务。
 # UAT/PRD 各自在部署服务器的 backend/ 下维护 application-uat.yml 或 application-prd.yml。
 # 可从本文件复制，设置 profile、app.auth_mode: sso、server.host: 127.0.0.1、
 # server.port（UAT: 9011，PRD: 9012）、server.frontend_dist: ../frontend/dist，
@@ -11,9 +12,10 @@ profile: local
 # -----------------------------------------------------------------------------
 app:
   # 认证实现。
+  # none ：单机模式。不做登录认证，所有请求视为同一本机用户，不再做文档归属隔离。
   # sso  ：统一登录。必须配齐下方 oidc 参数，否则拒绝登录。
-  # local：仅本地开发。允许用户名密码注册和登录，禁止用于生产。
-  auth_mode: local
+  # local：账号模式。允许用户名密码注册和登录，禁止用于生产。
+  auth_mode: none
 
   # 模型调用实现。当前内置 openai_compat，走 OpenAI 兼容 Chat Completions。
   model_provider: openai_compat
@@ -64,7 +66,7 @@ log:
 
 # -----------------------------------------------------------------------------
 # 四、身份认证与管理员
-# AUTH_MODE=sso 时必须填写 issuer、client 和回调地址。
+# AUTH_MODE=sso 时必须填写 issuer、client 和回调地址；AUTH_MODE=none 时保持为空。
 # -----------------------------------------------------------------------------
 oidc:
   # Keycloak Realm 的 issuer，例如 https://id.example.com/realms/company
@@ -96,7 +98,7 @@ oidc:
 # -----------------------------------------------------------------------------
 # 五、数据库
 # 账户、会话、文档归属、术语、对象元数据都存在这里。
-# 本地留空时使用 data_dir/accounts.sqlite3，部署时须显式指定当前环境的数据库。
+# 单机版本留空，使用 data_dir/accounts.sqlite3；部署时须显式指定当前环境的数据库。
 # 使用 MySQL 时请对密码做 URL 编码，例如 @ 写成 %40。
 # -----------------------------------------------------------------------------
 database:

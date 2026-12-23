@@ -53,8 +53,10 @@ def failure():
 
 @router.get('/config')
 def config():
+    """Startup bootstrap for the SPA: login mode and whether OSS upload is offered."""
     s = get_settings()
-    return {'mode':s.auth_mode, 'login_url':'/api/auth/oidc/login'}
+    oss_enabled = s.storage_backend == 's3' or s.upload_translated_to_oss
+    return {'mode': s.auth_mode, 'login_url': '/api/auth/oidc/login', 'oss_enabled': oss_enabled}
 
 
 @router.get('/oidc/login')

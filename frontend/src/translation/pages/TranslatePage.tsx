@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom'
 import { api, type DocumentMeta, type TranslateResult } from '../api'
 import HomePage from './HomePage'
 import { isRunning, statusLabel } from '../documentStatus'
+import { useAccount } from '../../system/Auth'
 
 export default function TranslatePage() {
   const { docId } = useParams()
@@ -18,6 +19,7 @@ function PDFPage({ docId, page, kind, revision, zoom, runId }: { docId: string; 
 }
 
 function DocumentReader({ docId }: { docId: string }) {
+  const { ossEnabled } = useAccount()
   const [meta, setMeta] = useState<DocumentMeta | null>(null)
   const [result, setResult] = useState<TranslateResult | null>(null)
   const [page, setPage] = useState(1)
@@ -78,7 +80,7 @@ function DocumentReader({ docId }: { docId: string }) {
   const running = !!meta && isRunning(meta.status)
   const selectedPages = meta?.selected_pages?.length ? meta.selected_pages : Array.from({ length: meta?.page_count || 0 }, (_, i) => i + 1)
   const completedPages = (meta?.completed_pages || []).filter(p => selectedPages.includes(p))
-  const canUploadToOss = !!result?.output_pdf && !!meta?.output_ready && !running && !busy
+  const canUploadToOss = ossEnabled && !!result?.output_pdf && !!meta?.output_ready && !running && !busy
   const start = async () => {
     setBusy(true); setError('')
     try { const chosen = parsePages(selection, meta?.page_count || 0); const next = await api.translate(docId, {pages:chosen, source_lang: meta?.source_lang || 'en', target_lang: meta?.target_lang || 'zh'}); mutationEpoch.current += 1; setMeta(next); setResult(null); setPollEpoch(value => value + 1) }

@@ -2,8 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { request } from './http'
 
 type User = { id: string; username: string; display_name: string; role?: 'admin' | 'user' }
-type AuthConfig = { mode: 'sso' | 'local'; login_url: string }
-const Context = createContext<{ user: User; logout: () => void }>({ user: { id: '', username: '', display_name: '' }, logout: () => {} })
+type AuthMode = 'sso' | 'local' | 'none'
+type AuthConfig = { mode: AuthMode; login_url: string; oss_enabled?: boolean }
+const Context = createContext<{ user: User; logout: () => void; authMode: AuthMode; ossEnabled: boolean }>({
+  user: { id: '', username: '', display_name: '' }, logout: () => {}, authMode: 'local', ossEnabled: false,
+})
 export const useAccount = () => useContext(Context)
 
 export default function Auth({ children }: { children: ReactNode }) {
@@ -80,6 +83,12 @@ export default function Auth({ children }: { children: ReactNode }) {
     } finally { loggingOut.current = false; setBusy(false) }
   }
   if (loading) return <main className="page" role="status">正在验证登录状态…</main>
+  if (!user && config?.mode === 'none') return <main className="auth-page"><section className="auth-card">
+    <div className="brand-mark" aria-hidden="true">AT</div><h1>学术论文翻译</h1>
+    {error && <p className="error notice" role="alert">{error}</p>}
+    <p>单机模式无需登录，当前未能读取本机用户，请确认后端服务正常后重试。</p>
+    <button className="btn primary" onClick={() => void load()} disabled={busy}>重试</button>
+  </section></main>
   if (!user) return <main className="auth-page"><section className="auth-card">
     <div className="brand-mark" aria-hidden="true">AT</div><h1>学术论文翻译</h1>
     {error && <p className="error notice" role="alert">{error}</p>}
@@ -93,7 +102,7 @@ export default function Auth({ children }: { children: ReactNode }) {
       <button className="btn primary" onClick={logoutAttempted.current ? () => location.assign('/api/auth/oidc/logged-out') : config ? enter : () => { void load() }} disabled={busy}>{logoutAttempted.current ? '处理统一退出' : '重新登录'}</button>
     </>}
   </section></main>
-  return <Context.Provider value={{ user, logout: () => { void logout() } }}>
+  return <Context.Provider value={{ user, logout: () => { void logout() }, authMode: config?.mode || 'local', ossEnabled: !!config?.oss_enabled }}>
     {busy && <div role="status" aria-live="polite" className="notice">正在退出统一登录…</div>}
     {error && <div role="alert" className="error notice">{error}</div>}{children}
   </Context.Provider>

@@ -13,9 +13,10 @@ profile: local
 # -----------------------------------------------------------------------------
 app:
   # 认证实现。
+  # none ：单机模式。不做登录认证，所有请求视为同一本机用户，不再做文档归属隔离。
   # sso  ：统一登录。必须配齐下方 oidc 参数，否则拒绝登录。
-  # local：仅本地开发。允许用户名密码注册和登录，禁止用于生产。
-  auth_mode: local
+  # local：账号模式。允许用户名密码注册和登录，禁止用于生产。
+  auth_mode: none
 
   # 模型调用实现。当前内置 openai_compat，走 OpenAI 兼容 Chat Completions。
   model_provider: openai_compat
@@ -62,6 +63,7 @@ log:
 # -----------------------------------------------------------------------------
 # 四、身份认证与管理员
 # AUTH_MODE=sso 时必须填写 issuer、client 和回调地址。
+# 单机模式（AUTH_MODE=none）下本段保持为空即可。
 # -----------------------------------------------------------------------------
 oidc:
   # Keycloak Realm 的 issuer，例如 https://id.example.com/realms/company
@@ -80,32 +82,33 @@ oidc:
   session_seconds: 300
 
   # 受信任的门户 HTTPS 源，只能写协议+主机+端口，不能带路径。
-  portal_allowed_origin: https://192.168.21.121:5050
+  portal_allowed_origin: ""
 
   # 统一退出后的门户登录页。必须与 portal_allowed_origin 同源，且路径为 /signin?reauth=1。
   portal_login_url: ""
 
   # 访问 Keycloak 或内部 HTTPS 服务时使用的 CA 包路径。
   # 应同时包含公共根证书和公司 CA，不要关闭 TLS 校验。
-  # 相对路径按 backend 目录解析。本地默认复用 UAT 证书。
-  ssl_cert_file: config/uat/oidc-ca.pem
+  # 相对路径按 backend 目录解析。单机模式不使用，留空走系统信任链。
+  ssl_cert_file: ""
 
 # -----------------------------------------------------------------------------
 # 五、数据库
 # 账户、会话、文档归属、术语、对象元数据都存在这里。
-# 留空时使用 data_dir/accounts.sqlite3。
-# 使用 MySQL 时请对密码做 URL 编码，例如 @ 写成 %40。
+# 单机版本使用 SQLite：留空即使用 data_dir/accounts.sqlite3，无需外部数据库。
+# 如需 MySQL，请填写完整连接地址，并对密码做 URL 编码，例如 @ 写成 %40。
 # -----------------------------------------------------------------------------
 database:
-  url: mysql+pymysql://mysqladmin:Pass%401234@192.168.21.121:3306/academic_translate?charset=utf8mb4
+  url: ""
 
 # -----------------------------------------------------------------------------
 # 六、对象存储
-# storage_backend=s3，或本地模式开启自动上传译文时，需要填完整。
+# 单机版本不上传 OSS：storage_backend 保持 local，自动上传保持 false。
+# 只有改用 s3 或显式开启自动上传时才需要填写下面的地址与凭据。
 # -----------------------------------------------------------------------------
 s3:
   # S3 兼容服务地址。
-  endpoint_url: http://192.168.21.121:8333
+  endpoint_url: ""
 
   # 存储桶名称。
   bucket: academic-translate-files
@@ -118,8 +121,8 @@ s3:
   secret_key: ""
 
   # 本地存储模式下，整份译文完成后是否自动上传到 OSS。
-  # true 只表示尝试上传；地址或凭据不完整时上传会失败，本地译文仍保留。
-  upload_translated_to_oss: true
+  # 单机版本关闭；true 只表示尝试上传，地址或凭据不完整时上传会失败，本地译文仍保留。
+  upload_translated_to_oss: false
 
 # -----------------------------------------------------------------------------
 # 七、模型连接

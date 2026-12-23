@@ -34,7 +34,7 @@ function useModelHealth() {
 }
 
 export default function App() {
-  const {user,logout} = useAccount()
+  const {user,logout,authMode} = useAccount()
   const location = useLocation()
   const docId = matchPath('/translate/:docId', location.pathname)?.params.docId
   const [documentTab, setDocumentTab] = useState<{ to: string; label: string } | null>(null)
@@ -70,7 +70,8 @@ export default function App() {
               {item.label}
             </NavLink>
           ))}
-          {user.role === 'admin' && (
+          {/* Single-machine mode ships its model connection in YAML, so no in-app settings entry. */}
+          {authMode !== 'none' && user.role === 'admin' && (
             <NavLink end to="/models" className={({ isActive }) => (isActive ? 'nav-item active' : 'nav-item')}>
               模型配置
             </NavLink>
@@ -80,7 +81,7 @@ export default function App() {
             <span className="document-tab-label">文档详情 · {documentTab.label}</span>
           </NavLink>}
         </nav>
-        <div className="account-menu"><span className="account-avatar" aria-hidden="true">{(user.display_name || user.username).slice(0,1)}</span><span className="account-name" title={user.display_name}>{user.display_name}</span><button className="btn ghost" onClick={logout}>退出登录</button></div>
+        <div className="account-menu"><span className="account-avatar" aria-hidden="true">{(user.display_name || user.username).slice(0,1)}</span><span className="account-name" title={user.display_name}>{user.display_name}</span>{authMode !== 'none' && <button className="btn ghost" onClick={logout}>退出登录</button>}</div>
       </header>
       <main className="main">
         {health && !health.ok && !bannerDismissed && (

@@ -6,12 +6,13 @@
 
 ## 个人空间与自定义翻译
 
-- 注册/登录后只显示本人上传文档；预览、结果和删除接口均检查归属。
+- 单机模式（`auth_mode: none`，本地默认）无需登录：所有请求视为同一本机用户，不隔离文档归属，历史文档继续可见。
+- 账号模式（`auth_mode: local`）与统一登录（`auth_mode: sso`）下，登录后只显示本人上传文档；预览、结果和删除接口均检查归属。
 - 上传不再自动翻译；详情页支持页码范围（如 `1-3,5,8-10`），未选页保留此前译文，没有译文的页面显示原文。
 - “我的术语库”支持新增、编辑、删除不翻译的词汇，任务启动时固定快照。
 - 所有账户共用配置文件中的模型连接，具体见“配置说明”。
 - 删除会移除原文、译文及相关页面文件；正在处理的任务不可删除。
-- 账户及权限通过 YAML 的 database.url 连接 MySQL，开发可使用 SQLite；旧文档默认无归属、不可见。
+- 账户、会话、归属、术语和对象元数据统一存于 SQLAlchemy 数据库：单机默认 `database.url` 留空并使用数据目录内的 SQLite，部署环境可配置 MySQL。
 
 详细设计、数据库配置及接口见 个人空间与选页翻译（本地文档：`docs/个人空间与选页翻译.md`）。
 
@@ -23,10 +24,10 @@
 | 逐页展示 | 每页完成翻译、校验及排版后即可阅读；任务失败时保留已完成页面 |
 | 阅读与对照 | 原文、译文、双语对照模式，支持翻页和缩放；预览直接渲染实际 PDF |
 | 固定导航 | 顶部提供翻译列表、历史记录、模型配置和当前文档详情标签 |
-| 模型配置 | 查看全局配置并测试连接 |
+| 模型配置 | 账号与统一登录模式下由管理员查看全局配置、测试连接并保存；单机模式不提供该菜单，连接写在 YAML 的 `llm` 段 |
 | 版面处理 | 识别标题、正文、目录、字段列表、图标、公式等，按类型选择回填策略 |
 | 内容保护 | 校验数字、单位、引用和图表编号；保护已识别的公式、图片及命令等内容 |
-| OSS 上传 | 支持 S3 兼容对象存储；本地译文可自动或手动上传并校验，失败可重试 |
+| OSS 上传 | 支持 S3 兼容对象存储；单机默认关闭（仅本地保存），需要时可开启自动或手动上传并校验 |
 | 几何区域识别 | 原生文本解析后进行同行碎片、段落、列表与栏边界划分，后续合并复用同一边界约束 |
 | 问题追踪 | 页底折叠展示处理结果；详细 QA、排版判断和耗时保存在结果文件及日志中 |
 
@@ -38,7 +39,7 @@
 | HTTP 与数据模型 | Python ≥3.13、FastAPI 0.115.6、Uvicorn 0.34.0、Pydantic 2.10.4、pydantic-settings；后端安装以 [requirements.txt](backend/requirements.txt) 为准 |
 | PDF 与图像 | PyMuPDF 1.25.1、Pillow、NumPy、Matplotlib；原生 PDF 文本提取、渲染、字体测量与回填 |
 | 模型集成 | OpenAI Python SDK 1.58.1，通过兼容的 Chat Completions 接口调用模型；asyncio 控制并发与请求预算 |
-| 账户与文件元数据 | SQLAlchemy Core 2.0.36；SQLite 开发默认、MySQL/PyMySQL 可配置；由 `schema_migrations` 管理版本 1 基线，支持旧无版本数据库检查与登记 |
+| 账户与文件元数据 | SQLAlchemy Core 2.0.36；单机默认 SQLite、MySQL/PyMySQL 可配置；由 `schema_migrations` 管理版本 1 基线，支持旧无版本数据库检查与登记 |
 | 文件与任务状态 | 本地 PDF/JSON；boto3 访问 S3 兼容 OSS，数据库记录对象归属、位置、摘要与状态 |
 | 启动与部署 | Windows PowerShell/bat；Linux Jenkins + Shell + Uvicorn；生产 FastAPI 同端口托管构建后的 SPA |
 | 验证 | Python unittest、前端 TypeScript/Vite 构建、依赖样本和服务的浏览器检查脚本 |
@@ -89,7 +90,7 @@ flowchart TD
 | --- | --- |
 | backend/app/main.py、web.py、serve.py | FastAPI 装配、SPA 托管和按环境启动 |
 | backend/app/system/config.py、yaml_config.py | 配置模型、校验、YAML 加载与模型设置写入 |
-| backend/app/system/auth/ | 本地会话、Keycloak、管理员身份、账户仓储与登录接口 |
+| backend/app/system/auth/ | 单机模式、本地会话、Keycloak、管理员身份、账户仓储与登录接口 |
 | backend/app/system/db/ | SQLAlchemy 连接、表定义、数据库版本与迁移 |
 | backend/app/system/model/、storage/ | 模型请求限流、运行配置、S3、本地存储和对象元数据 |
 | backend/app/system/logging_setup.py、middleware.py、request_context.py、trace.py | 运行日志、请求 ID、网关和诊断日志写入 |
@@ -233,7 +234,7 @@ manage.bat restart backend
 - 健康检查：<http://127.0.0.1:9010/api/health>
 - 日志：后端 `logs/AcademicTranslate-年月日时分秒.log`，前端 `.runtime/frontend.log`
 
-首次打开后，在“模型配置”中测试连接，然后返回翻译列表上传 PDF。进入详情页后可选页翻译和阅读译文。
+首次打开后直接进入翻译列表上传 PDF；单机模式的模型连接来自 `application-local.yml` 的 `llm` 段，可调用 `POST /api/llm/test` 自检，改配置后重启后端。账号与统一登录模式仍在“模型配置”菜单里测试和保存连接。进入详情页后可选页翻译和阅读译文。
 
 ### 手动启动
 
@@ -257,7 +258,7 @@ npm run dev
 
 前端开发服务器默认将 API 请求代理至本机后端 9010 端口。管理脚本会把 YAML 中的实际端口传给 Vite，手动启动时可设置 DEV_BACKEND_PORT。默认监听 `0.0.0.0`；局域网设备可访问 `http://<服务机器的局域网 IP>:5173`，需要系统防火墙允许访问。
 
-当前服务提供账户登录及个人数据隔离；已登录用户只能查看脱敏模型配置和测试连接。不要直接作为公开互联网服务部署。页面图像和待译文字会发送给配置的模型服务，本地存储不等于完全离线翻译。
+本地默认是单机版本：`auth_mode: none`，打开页面即进入工作台，不需要注册登录，也不上传 OSS；需要账户隔离或统一登录时再改回 `local`/`sso`。`none` 只能用于 local，部署入口会拒绝该模式。页面图像和待译文字仍会发送给配置的模型服务，本地存储不等于完全离线翻译；不要把当前实现直接作为公开互联网服务部署。
 
 ## 配置说明
 
@@ -265,7 +266,7 @@ npm run dev
 
 | 环境 | 运行文件 | 监听与认证 |
 | --- | --- | --- |
-| local | backend/application-local.yml，缺失时读取公共默认配置 | 默认 0.0.0.0:9010，使用本地账户 |
+| local | backend/application-local.yml，缺失时读取公共默认配置 | 默认 0.0.0.0:9010，单机模式免登录（`auth_mode: none`） |
 | uat | UAT 主机的 backend/application-uat.yml | 127.0.0.1:9011，使用统一登录 |
 | prd | PRD 主机的 backend/application-prd.yml | 127.0.0.1:9012，使用统一登录 |
 
@@ -273,15 +274,15 @@ npm run dev
 
 | 配置段 | 职责与可选项 |
 | --- | --- |
-| `app`、`oidc` | 认证实现 `local` 或 `sso`、管理员身份、Keycloak、会话时间与专用 CA。UAT/PRD 走统一登录 |
+| `app`、`oidc` | 认证实现 `none`（单机免登录，仅 local）、`local`（账号登录）或 `sso`（统一登录），以及管理员身份、Keycloak、会话时间与专用 CA。UAT/PRD 走统一登录 |
 | `server` | 监听主机及端口、数据目录与 SPA 路径。Jenkins 发布的 SPA 位于 `frontend/dist` |
 | `log` | 日志级别、目录、文件名、文件日志开关、单文件大小和保留份数 |
-| `database` | 当前环境数据库连接。local 留空使用数据目录内的 SQLite |
-| `app.storage_backend`、`s3` | 本地或 S3 兼容存储。local 可额外上传一份译文 |
+| `database` | 当前环境数据库连接。单机留空即用数据目录内的 SQLite；部署环境填写 MySQL |
+| `app.storage_backend`、`s3` | 本地或 S3 兼容存储。单机默认 `local` 且 `upload_translated_to_oss: false`，也可为 `local` 开启一份译文上传 |
 | `app.model_provider`、`llm` | 模型适配器默认 `openai_compat`。支持模型地址、密钥、请求预算、并发、熔断和 `auto/text/vision` |
 | `runtime`、`pdf`、`fonts` | 页面并发、快照队列、版面识别及中文字体 |
 
-文件路径以 `backend/` 为基准。UAT 使用随源码发布的 Keycloak CA，PRD 使用目标服务器上 YAML 指定的 CA。站点 HTTPS 证书由 Nginx 管理。修改多数配置项后重启后端。管理员通过界面保存全局模型设置时，服务将结果回写到当前环境的私有 YAML。翻译和视觉角色继承主模型，新任务读取最新设置，运行中的任务使用已有快照。
+文件路径以 `backend/` 为基准。UAT 使用随源码发布的 Keycloak CA，PRD 使用目标服务器上 YAML 指定的 CA。站点 HTTPS 证书由 Nginx 管理。修改多数配置项后重启后端。账号与统一登录模式的管理员通过界面保存全局模型设置时，服务将结果回写到当前环境的私有 YAML；单机模式只在 YAML 的 `llm` 段维护。翻译和视觉角色继承主模型，新任务读取最新设置，运行中的任务使用已有快照。
 
 ## 数据与诊断
 

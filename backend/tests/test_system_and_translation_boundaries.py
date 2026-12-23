@@ -108,7 +108,67 @@ class ProjectBoundaryTests(unittest.TestCase):
             self.assertIn("# prompt note", text)
             self.assertEqual(yaml.safe_load(text)["llm"],
                              {"system_prompt": prompt, "model": "openai-compatible", "max_tokens": 32})
-            self.assertTrue(yaml.safe_load(text)["pdf"]["region_analysis"])
+        self.assertTrue(yaml.safe_load(text)["pdf"]["region_analysis"])
+
+
+class SingleMachineModeTests(unittest.TestCase):
+    """auth_mode=none keeps the tool usable without accounts or OSS."""
+
+    def test_single_machine_mode_skips_login_and_ownership(self):
+        with TemporaryDirectory() as tmp:
+            location = Path(tmp)
+            config = location / "application-local.yml"
+            config.write_text(
+                "profile: local\napp: {auth_mode: none, storage_backend: local}\n"
+                "server: {data_dir: data}\nlog: {file_enabled: false}\n"
+                "database: {url: ''}\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"APP_PROFILE": "local", "APP_CONFIG_FILE": str(config)}, clear=True):
+                get_settings.cache_clear()
+                _engine.cache_clear()
+                try:
+                    from app.main import app
+
+                    with TestClient(app) as client:
+                        bootstrap = client.get("/api/auth/config").json()
+                        self.assertEqual(bootstrap["mode"], "none")
+                        self.assertFalse(bootstrap["oss_enabled"])
+                        user = client.get("/api/auth/me").json()
+                        self.assertEqual((user["id"], user["role"]), ("local", "admin"))
+                        self.assertEqual(
+                            client.post("/api/auth/login",
+                                        json={"username": "alice", "password": "test-password-alice"}).status_code,
+                            403,
+                        )
+                        self.assertEqual(client.get("/api/admin/diagnostics").status_code, 200)
+                        self.assertEqual(client.post("/api/terminology", json={"term": "Example"}).status_code, 200)
+
+                        with fitz.open() as pdf:
+                            pdf.new_page().insert_text((72, 72), "Example")
+                            uploaded = client.post("/api/documents/upload",
+                                                   files={"file": ("sample.pdf", pdf.tobytes(), "application/pdf")})
+                        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+                        doc_id = uploaded.json()["doc_id"]
+
+                        # A record left by an earlier account-based run stays readable.
+                        from app.system.db.database import engine
+                        from app.translation.services.user_documents import UserDocumentsRepository
+                        repository = UserDocumentsRepository(engine)
+                        repository.forget_owner(doc_id)
+                        repository.add_owner(doc_id, "someone-else")
+
+                        self.assertEqual([meta["doc_id"] for meta in client.get("/api/documents").json()], [doc_id])
+                        self.assertEqual(client.get(f"/api/documents/{doc_id}").status_code, 200)
+                        self.assertEqual(
+                            client.get(f"/api/documents/{doc_id}/pages/1.png", params={"kind": "source"}).status_code,
+                            200,
+                        )
+                finally:
+                    if _engine.cache_info().currsize:
+                        _engine().dispose()
+                    _engine.cache_clear()
+                    get_settings.cache_clear()
 
 
 class TranslationEntryPointTests(unittest.TestCase):
