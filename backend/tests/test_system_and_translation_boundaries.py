@@ -182,6 +182,8 @@ class SingleMachineModeTests(unittest.TestCase):
 
                         self.assertEqual([meta["doc_id"] for meta in client.get("/api/documents").json()], [doc_id])
                         self.assertEqual(client.get(f"/api/documents/{doc_id}").status_code, 200)
+                        # The translated.pdf download exists but must stay closed until a translation finished.
+                        self.assertEqual(client.get(f"/api/documents/{doc_id}/translated.pdf").status_code, 404)
                         self.assertEqual(
                             client.get(f"/api/documents/{doc_id}/pages/1.png", params={"kind": "source"}).status_code,
                             200,
@@ -234,9 +236,11 @@ class TranslationEntryPointTests(unittest.TestCase):
                         self.assertEqual(client.get(f"/api/documents/{doc_id}").status_code, 200)
                         document_url = f"/api/documents/{doc_id}"
                         paths = client.get("/openapi.json").json()["paths"]
-                        for filename in ("source.pdf", "translated.pdf"):
-                            self.assertNotIn(f"/api/documents/{{doc_id}}/{filename}", paths)
-                            self.assertEqual(client.get(f"{document_url}/{filename}").status_code, 404)
+                        self.assertNotIn("/api/documents/{doc_id}/source.pdf", paths)
+                        self.assertEqual(client.get(f"{document_url}/source.pdf").status_code, 404)
+                        # Finished translations are downloadable; incomplete ones still 404.
+                        self.assertIn("/api/documents/{doc_id}/translated.pdf", paths)
+                        self.assertEqual(client.get(f"{document_url}/translated.pdf").status_code, 404)
                         for kind in ("source", "target"):
                             preview = client.get(f"{document_url}/pages/1.png", params={"kind": kind})
                             self.assertEqual(preview.status_code, 200, preview.text if not preview.is_success else "")
