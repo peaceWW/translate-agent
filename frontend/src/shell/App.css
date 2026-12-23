@@ -548,19 +548,6 @@ th {
   .app-header .document-tab { max-width:240px; }
 }
 
-.export-dialog {
-  width: min(520px, calc(100vw - 32px));
-  padding: 24px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-  color: var(--ink);
-  box-shadow: var(--shadow);
-}
-.export-dialog::backdrop { background: rgba(0, 0, 0, .45); }
-.export-dialog h2 { margin-top: 0; }
-.export-dialog .header-actions { justify-content: flex-end; }
-.export-filename { overflow-wrap: anywhere; color: var(--muted); margin-bottom: 24px; }
 .main { min-width:0; padding:36px 40px; }
 .page { max-width:1440px; min-width:0; }
 .page-header { align-items:center; margin-bottom:26px; flex-wrap:wrap; }

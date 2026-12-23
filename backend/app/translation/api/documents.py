@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from typing import Optional, Literal
 from functools import lru_cache
-import re
 import asyncio
 import fitz
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, Query, Depends, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from app.translation.agents.orchestrator import document_agent
@@ -145,30 +144,6 @@ async def get_result(doc_id: str):
     if not result:
         return {"status": meta.status, "progress": meta.progress, "message": meta.message}
     return result
-
-
-@router.get("/{doc_id}/source.pdf")
-async def download_source(doc_id: str):
-    path = await run_blocking(document_agent.source_pdf_path, doc_id)
-    if not path.exists():
-        raise HTTPException(404, "源文件不存在")
-    return FileResponse(path, media_type="application/pdf", filename="source.pdf")
-
-
-@router.get("/{doc_id}/translated.pdf")
-async def download_translated(doc_id: str):
-    meta = document_agent.get_meta(doc_id)
-    if not meta or meta.status != "completed" or not meta.output_ready:
-        raise HTTPException(404, "当前任务的译文 PDF 尚未生成")
-    path = document_agent.output_pdf_path(doc_id)
-    if document_agent.object_files.enabled:
-        path = await run_blocking(document_agent.object_files.materialize, doc_id, path, 'translated')
-    if not path.exists():
-        raise HTTPException(404, "译文 PDF 尚未生成")
-    original = re.split(r'[/\\]', meta.filename)[-1]
-    stem = re.sub(r'\.pdf$', '', original, flags=re.IGNORECASE)
-    stem = re.sub(r'[\x00-\x1f\x7f]', '', stem).strip() or 'document'
-    return FileResponse(path, media_type="application/pdf", filename=f"{stem}_chinese.pdf")
 
 
 class RetranslateBody(BaseModel):

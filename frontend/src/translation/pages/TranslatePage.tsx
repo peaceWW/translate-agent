@@ -30,7 +30,6 @@ function DocumentReader({ docId }: { docId: string }) {
   const [revision, setRevision] = useState(0)
   const [error, setError] = useState('')
   const viewer = useRef<HTMLDivElement>(null)
-  const exportDialog = useRef<HTMLDialogElement>(null)
   const mutationEpoch = useRef(0)
   const [pollEpoch, setPollEpoch] = useState(0)
   useEffect(() => {
@@ -79,8 +78,7 @@ function DocumentReader({ docId }: { docId: string }) {
   const running = !!meta && isRunning(meta.status)
   const selectedPages = meta?.selected_pages?.length ? meta.selected_pages : Array.from({ length: meta?.page_count || 0 }, (_, i) => i + 1)
   const completedPages = (meta?.completed_pages || []).filter(p => selectedPages.includes(p))
-  const ready = !!result?.output_pdf && !!meta?.output_ready && !running && !busy
-  useEffect(() => { if (!ready) exportDialog.current?.close() }, [ready])
+  const canUploadToOss = !!result?.output_pdf && !!meta?.output_ready && !running && !busy
   const start = async () => {
     setBusy(true); setError('')
     try { const chosen = parsePages(selection, meta?.page_count || 0); const next = await api.translate(docId, {pages:chosen, source_lang: meta?.source_lang || 'en', target_lang: meta?.target_lang || 'zh'}); mutationEpoch.current += 1; setMeta(next); setResult(null); setPollEpoch(value => value + 1) }
@@ -98,30 +96,19 @@ function DocumentReader({ docId }: { docId: string }) {
     if (row && viewer.current) viewer.current.scrollTo({ top: row.offsetTop - viewer.current.offsetTop, behavior: 'smooth' })
   }
   const pages = Array.from({ length: meta?.page_count || 0 }, (_, i) => i + 1)
-  const exportName = `${(meta?.filename || 'document.pdf').split(/[\\/]/).pop()!.replace(/\.pdf$/i, '')}_chinese.pdf`
   const layout = result?.layout_report
   return <div className="page workspace pdf-workspace">
     <header className="page-header reader-header">
       <div><h1>{meta?.filename || '加载文档…'}</h1><p className="muted small" role="status">{statusLabel[meta?.status || ''] || '加载中'} · {Math.round(meta?.progress || 0)}%</p></div>
       <div className="header-actions">
-        {ready && <button className="btn primary" onClick={() => exportDialog.current?.showModal()}>导出译文</button>}
         {running && <button className="btn danger" disabled={stopping} onClick={() => void stop()}>{stopping ? '正在停止…' : '停止翻译'}</button>}
         <button className="btn ghost" disabled={busy || running || !meta} onClick={() => void start()}>{busy || running ? '正在翻译…' : result ? '重译所选页' : '开始选页翻译'}</button>
       </div>
     </header>
-    <dialog ref={exportDialog} className="export-dialog" aria-labelledby="export-title" aria-describedby="export-description">
-      <h2 id="export-title">导出译文</h2>
-      <p id="export-description">确认下载中文译文 PDF？</p>
-      <p className="export-filename">{exportName}</p>
-      <div className="header-actions">
-        <button className="btn ghost" autoFocus onClick={() => exportDialog.current?.close()}>取消</button>
-        {ready && <a className="btn primary" href={`/api/documents/${docId}/translated.pdf?v=${revision}`} download={exportName} onClick={() => exportDialog.current?.close()}>确认下载</a>}
-      </div>
-    </dialog>
     {(running || (meta?.status === 'failed' && !!meta.completed_pages?.length)) && <div className="page-progress" role="status"><span>本次已完成 {completedPages.length} / {selectedPages.length} 页</span><progress max={selectedPages.length || 1} value={completedPages.length} /><span>{meta?.status === 'failed' ? '任务中断，已完成的页面仍可阅读' : '仅处理本次所选页面，完成一页即可查看'}</span></div>}
     {!running && <div className="selection-panel"><label>翻译页码 <input aria-label="翻译页码" value={selection} onChange={e=>setSelection(e.target.value)} placeholder="留空为全部，例如 1-3,5,8-10" /></label><span className="muted">仅翻译所选页；其他页保留已有译文，未译页显示原文。</span><button className="btn primary" disabled={busy || !meta} onClick={()=>void start()}>开始选页翻译</button><button className="btn danger" disabled={busy} onClick={()=>{if(window.confirm('删除此文件及全部译文？'))void api.deleteDoc(docId).then(()=>window.location.assign('/translate')).catch(e=>setError(String(e)))}}>删除文件及译文</button></div>}
     <div className="translated-pages"><strong>已翻译页码</strong><span>{meta?.translated_pages?.length ? formatPages(meta.translated_pages) : '暂无'}</span><span className="muted">累计 {meta?.translated_pages?.length || 0} / {meta?.page_count || 0} 页</span>{meta?.selected_pages && <span className="muted">{running ? '本次' : '上次'}选择：{formatPages(meta.selected_pages)}</span>}</div>
-    {ready && <div className="translated-pages"><span>{meta?.oss_upload_message || '译文已保存在本地'}</span><button className="btn" disabled={busy} onClick={async () => { setBusy(true); setError(''); try { setMeta(await api.uploadTranslated(docId)) } catch (e) { setError(e instanceof Error ? e.message : '上传失败') } finally { setBusy(false) } }}>{meta?.oss_upload_status === 'uploaded' ? '校验 OSS 文件' : meta?.oss_upload_status === 'failed' ? '重试上传 OSS' : '上传译文到 OSS'}</button></div>}
+    {canUploadToOss && <div className="translated-pages"><span>{meta?.oss_upload_message || '译文已保存在本地'}</span><button className="btn" disabled={busy} onClick={async () => { setBusy(true); setError(''); try { setMeta(await api.uploadTranslated(docId)) } catch (e) { setError(e instanceof Error ? e.message : '上传失败') } finally { setBusy(false) } }}>{meta?.oss_upload_status === 'uploaded' ? '校验 OSS 文件' : meta?.oss_upload_status === 'failed' ? '重试上传 OSS' : '上传译文到 OSS'}</button></div>}
     <div className="reader-toolbar pdf-toolbar"><div className="segmented">{(['source', 'target', 'bilingual'] as const).map(v => <button key={v} className={view === v ? 'active' : ''} onClick={() => setView(v)}>{v === 'source' ? '原文' : v === 'target' ? '译文' : '双语对照'}</button>)}</div><div className="pdf-controls"><button className="btn" disabled={page <= 1} onClick={() => goPage(page-1)}>上一页</button><label>页码 <select value={page} onChange={e => goPage(Number(e.target.value))}>{pages.map(p => <option key={p} value={p}>{p} / {meta?.page_count}</option>)}</select></label><button className="btn" disabled={page >= pages.length} onClick={() => goPage(page+1)}>下一页</button><label>缩放 <select value={zoom} onChange={e => setZoom(Number(e.target.value))}><option value={100}>适合宽度</option><option value={125}>125%</option><option value={150}>150%</option><option value={200}>200%</option></select></label></div></div>
     <div className={`pdf-column-titles ${view === 'bilingual' ? 'dual' : ''}`}>{view !== 'target' && <span>原文 / ORIGINAL</span>}{view !== 'source' && <span>译文 / TRANSLATED</span>}</div>
     <div className="pdf-scroll-view" ref={viewer} onScroll={() => { const container=viewer.current; if (!container) return; const rows=Array.from(container.querySelectorAll<HTMLElement>('[data-page]')); const current=rows.find(row => row.offsetTop + row.offsetHeight > container.scrollTop + container.offsetTop + 60); if(current) setPage(Number(current.dataset.page)) }}>

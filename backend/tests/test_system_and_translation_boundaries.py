@@ -150,11 +150,21 @@ class TranslationEntryPointTests(unittest.TestCase):
                         self.assertEqual(uploaded.status_code, 200, uploaded.text)
                         doc_id = uploaded.json()["doc_id"]
                         self.assertEqual(client.get(f"/api/documents/{doc_id}").status_code, 200)
+                        document_url = f"/api/documents/{doc_id}"
+                        paths = client.get("/openapi.json").json()["paths"]
+                        for filename in ("source.pdf", "translated.pdf"):
+                            self.assertNotIn(f"/api/documents/{{doc_id}}/{filename}", paths)
+                            self.assertEqual(client.get(f"{document_url}/{filename}").status_code, 404)
+                        for kind in ("source", "target"):
+                            preview = client.get(f"{document_url}/pages/1.png", params={"kind": kind})
+                            self.assertEqual(preview.status_code, 200, preview.text if not preview.is_success else "")
+                            self.assertEqual(preview.headers["content-type"], "image/png")
                         self.assertEqual(client.post("/api/auth/logout").status_code, 200)
                         self.assertEqual(client.post("/api/auth/register", json=bob).status_code, 200)
                         self.assertEqual(client.get("/api/documents").json(), [])
                         self.assertEqual(client.get("/api/terminology").json(), [])
                         self.assertEqual(client.get(f"/api/documents/{doc_id}").status_code, 404)
+                        self.assertEqual(client.get(f"{document_url}/pages/1.png").status_code, 404)
                 finally:
                     if _engine.cache_info().currsize:
                         _engine().dispose()

@@ -202,7 +202,7 @@ class PDFComposerService:
         try:
             with fitz.open(source_pdf) as source, fitz.open() as combined:
                 if len(page_files) != len(source):
-                    raise ValueError('页面未全部完成，无法导出全文')
+                    raise ValueError('页面未全部完成，无法组装全文')
                 for index, path in enumerate(page_files):
                     yield_pdf_thread()
                     if path is None:
@@ -410,7 +410,7 @@ class PDFComposerService:
                     for block,rect,html,css,floor,_,archive,_ in safe:
                         spare,scale = _insert_layout_html(page,rect,html,css=css,scale_low=floor,archive=archive)
                         if spare < 0:
-                            raise ValueError(f'第 {block.page} 页排版回填失败，已阻止导出')
+                            raise ValueError(f'第 {block.page} 页排版回填失败，已停止生成 PDF')
                         report['translated_blocks'] += 1
                     retained = {entry['source_id']: entry['reason'] for entry in report['retained_blocks']}
                     for sid, reason in retained.items():
@@ -451,7 +451,7 @@ class PDFComposerService:
                 doc.save(temporary, garbage=4, deflate=True)
             with fitz.open(temporary) as checked, fitz.open(source_pdf) as original:
                 if len(checked) != len(original) or any(a.rect != b.rect for a,b in zip(checked,original)):
-                    raise ValueError('页数或页面尺寸发生变化，已阻止导出')
+                    raise ValueError('页数或页面尺寸发生变化，已停止生成 PDF')
                 for index, (original_page, checked_page) in enumerate(zip(original, checked)):
                     _assert_image_inventory(original_page, checked_page)
                     _check_protected_pixels(original_page, checked_page, protected_pages[index], report, index + 1)
