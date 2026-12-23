@@ -82,6 +82,28 @@ class ProjectBoundaryTests(unittest.TestCase):
                 self.assertTrue(settings.system_prompt)
                 self.assertEqual(os.environ["DATABASE_URL"], "ignored")
 
+    def test_strict_mode_keeps_yaml_authoritative_over_shell_variables(self):
+        """The packaged service must ignore a login shell's HOST/PORT."""
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config = directory / "application-local.yml"
+            config.write_text(
+                "profile: local\napp: {auth_mode: none}\nserver: {host: 0.0.0.0, port: 9019}\n",
+                encoding="utf-8",
+            )
+            base_env = {"APP_PROFILE": "local", "APP_CONFIG_FILE": str(config),
+                        "HOST": "sh-AI-WS121", "PORT": "1234"}
+            with patch("app.system.yaml_config.BACKEND_DIR", directory):
+                get_settings.cache_clear()
+                self.addCleanup(get_settings.cache_clear)
+                with patch.dict(os.environ, {**base_env, "APP_CONFIG_STRICT": "1"}, clear=True):
+                    strict = get_settings()
+                    self.assertEqual((strict.host, strict.port), ("0.0.0.0", 9019))
+                get_settings.cache_clear()
+                with patch.dict(os.environ, base_env, clear=True):
+                    relaxed = get_settings()
+                    self.assertEqual((relaxed.host, relaxed.port), ("sh-AI-WS121", 1234))
+
     def test_local_storage_can_upload_only_an_optional_translation_copy(self):
         with patch("app.system.storage.provider.ObjectFiles") as storage:
             store = LocalObjectStore(Mock())
@@ -263,6 +285,129 @@ class ComposeGlyphEquivalenceTests(unittest.TestCase):
                 _canonical_glyph_text(extracted),
             )
         )
+
+
+class SingleMachineInstallTests(unittest.TestCase):
+    """Installer helpers: font detection/writing, pre-flight codes, SPA entry."""
+
+    def test_font_section_write_keeps_comments(self):
+        from app.system.yaml_config import save_config_section
+
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "application-local.yml"
+            config.write_text(
+                "# header note\nprofile: local\nfonts:\n  # font note\n  cjk_sans_regular: \"\"\n"
+                "  cjk_sans_bold: \"\"\n  cjk_serif_regular: \"\"\npdf: {region_analysis: true}\n",
+                encoding="utf-8",
+            )
+            save_config_section("fonts", {"cjk_sans_regular": "assets/a.ttc"}, config)
+            text = config.read_text(encoding="utf-8")
+            self.assertIn("# font note", text)
+            self.assertIn("# header note", text)
+            loaded = yaml.safe_load(text)
+            self.assertEqual(loaded["fonts"]["cjk_sans_regular"], "assets/a.ttc")
+            self.assertEqual(loaded["fonts"]["cjk_sans_bold"], "")
+            self.assertTrue(loaded["pdf"]["region_analysis"])
+
+    def test_font_detection_falls_back_to_bundled_files(self):
+        from app.system import font_setup
+
+        with TemporaryDirectory() as tmp:
+            bundled = Path(tmp)
+            (bundled / font_setup.BUNDLED["cjk_sans_regular"]).write_bytes(b"regular")
+            (bundled / font_setup.BUNDLED["cjk_sans_bold"]).write_bytes(b"bold")
+            with patch.object(font_setup, "BUNDLED_DIR", bundled), \
+                    patch.object(font_setup, "_system_regular", return_value=None), \
+                    patch.object(font_setup, "_system_bold", return_value=None), \
+                    patch.object(font_setup, "has_cjk_coverage", return_value=True):
+                result = font_setup.detect()
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["source"], "bundled")
+                self.assertTrue(str(result["regular"]).endswith(font_setup.BUNDLED["cjk_sans_regular"]))
+                self.assertTrue(str(result["bold"]).endswith(font_setup.BUNDLED["cjk_sans_bold"]))
+
+    def test_font_detection_reports_missing_when_nothing_is_usable(self):
+        from app.system import font_setup
+
+        with TemporaryDirectory() as tmp, patch.object(font_setup, "BUNDLED_DIR", Path(tmp)), \
+                patch.object(font_setup, "_system_regular", return_value=None), \
+                patch.object(font_setup, "_system_bold", return_value=None):
+            result = font_setup.detect()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["source"], "none")
+            self.assertIsNone(font_setup.write_config(result))
+
+    def test_preflight_exit_codes_split_fonts_and_model(self):
+        from app.preflight import _exit_code
+
+        def report(fonts=True, llm=True, port=True, data=True):
+            return {
+                "fonts": {"ok": fonts, "detail": ""},
+                "llm": {"ok": llm, "detail": ""},
+                "port": {"ok": port, "detail": ""},
+                "data_dir": {"ok": data, "detail": ""},
+            }
+
+        self.assertEqual(_exit_code(report(), strict_llm=True), 0)
+        self.assertEqual(_exit_code(report(fonts=False), strict_llm=True), 3)
+        self.assertEqual(_exit_code(report(llm=False), strict_llm=True), 4)
+        # An unreachable model is only a warning unless the installer is strict.
+        self.assertEqual(_exit_code(report(llm=False), strict_llm=False), 0)
+        self.assertEqual(_exit_code(report(fonts=False, llm=False), strict_llm=False), 5)
+        self.assertEqual(_exit_code(report(port=False), strict_llm=False), 6)
+        self.assertEqual(_exit_code(report(data=False), strict_llm=False), 7)
+
+    def test_local_serve_uses_spa_entry_when_dist_exists(self):
+        from app import serve
+
+        with TemporaryDirectory() as tmp:
+            location = Path(tmp)
+            dist = location / "dist"
+            dist.mkdir()
+            (dist / "index.html").write_text("<title>pkg</title>", encoding="utf-8")
+            config = location / "application-local.yml"
+            config.write_text(
+                f"profile: local\napp: {{auth_mode: none}}\n"
+                f"server: {{data_dir: data, frontend_dist: '{dist.as_posix()}'}}\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"APP_PROFILE": "local", "APP_CONFIG_FILE": str(config)}, clear=True), \
+                    patch("app.serve.uvicorn.run") as run, \
+                    patch.object(__import__("sys"), "argv", ["serve", "local", "start"]):
+                get_settings.cache_clear()
+                self.addCleanup(get_settings.cache_clear)
+                serve.main()
+                self.assertEqual(run.call_args[0][0], "app.web:app")
+
+    def test_deployment_host_rule_requires_explicit_remote_bind(self):
+        """uat/prd stay loopback-only unless server.allow_remote_bind opts out."""
+        from types import SimpleNamespace
+
+        from app import serve
+
+        settings = SimpleNamespace(
+            auth_mode="sso", model_provider="openai_compat", storage_backend="local",
+            host="0.0.0.0", allow_remote_bind=False, ssl_cert_file="",
+            database_url="sqlite://", s3_endpoint_url="", s3_access_key="",
+            s3_secret_key="", s3_bucket="bucket",
+            config_path=lambda value: Path(value),
+        )
+        for target, patch_args in (
+            ("app.system.auth.provider.AUTH_PROVIDERS.require", {}),
+            ("app.system.model.provider.MODEL_PROVIDERS.require", {}),
+            ("app.system.storage.provider.STORAGE_PROVIDERS.require", {}),
+            ("app.system.auth.oidc_client.configured", {"return_value": "https://app.example"}),
+            ("app.serve.portal_login_url", {}),
+            ("app.system.model.config.load_model_config", {}),
+        ):
+            patcher = patch(target, **patch_args)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        with self.assertRaisesRegex(ValueError, "allow_remote_bind"):
+            serve.check_deployment(settings)
+        settings.allow_remote_bind = True
+        serve.check_deployment(settings)
 
 
 class ListRefreshRuntimeTests(unittest.TestCase):

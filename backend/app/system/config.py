@@ -51,6 +51,9 @@ class Settings(BaseSettings):
 
     host: str = "0.0.0.0"
     port: int = Field(default=9010, ge=1, le=65535)
+    # Deployed (uat/prd) profiles normally listen on loopback behind a proxy.
+    # Single-machine installs may bind any address directly; opt in explicitly.
+    allow_remote_bind: bool = False
     data_dir: Path = Path("./data")
     frontend_dist: Path | None = None
     cjk_sans_regular: str = ""

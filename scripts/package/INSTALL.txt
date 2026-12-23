@@ -1,0 +1,64 @@
+AcademicTranslate 单机版安装说明
+================================
+
+安装包自带 Python 运行时、全部第三方依赖和中文字体兜底，目标机不需要
+Python、不需要联网、不需要 root、不注册开机自启。
+
+一、安装
+--------
+  tar xzf translate-agent-single-<版本>-linux-x86_64.tar.gz
+  cd translate-agent-single-<版本>-linux-x86_64
+  bash install.sh --prefix ~/academic-translate
+
+常用参数：
+  --prefix DIR   安装目录，默认 ~/academic-translate
+  --port N       服务端口，默认 9010
+  --host ADDR    监听地址，默认 0.0.0.0（局域网可访问）
+  --strict-llm   模型服务不可达时安装失败（默认只警告）
+  --skip-llm     安装时跳过模型连通检查
+  --no-fonts     不自动探测字体（沿用 YAML 现有配置）
+
+安装过程会：
+  1. 检查包完整性，创建 <prefix>/app、data、logs、run；
+  2. 用包内 Python 运行时创建虚拟环境，离线安装 wheelhouse；
+  3. 探测系统字体（Noto CJK、文泉驿等），没有则使用包内兜底字体，
+     并写入 backend/application-local.yml 的 fonts 段；
+  4. 检查字体、数据目录、端口和模型连通性：
+     - 字体/目录/端口异常：安装失败；
+     - 模型不可达：默认警告并继续（加 --strict-llm 则失败）；
+     - 字体与模型都不可用：安装失败。
+
+二、运行
+--------
+  bash <prefix>/app/scripts/start.sh     # 启动并做健康检查
+  bash <prefix>/app/scripts/status.sh    # 查看状态（退出码 0 运行中）
+  bash <prefix>/app/scripts/stop.sh      # 停止
+  bash <prefix>/app/scripts/uninstall.sh # 卸载程序，保留 data/logs
+
+浏览器访问 http://<本机地址>:<端口>/
+
+默认监听 0.0.0.0 且配置里 server.allow_remote_bind 为 true，局域网内任意机器
+都可以用 http://<服务器IP>:<端口>/ 访问，不需要 Nginx。只给本机用时安装时加
+--host 127.0.0.1。
+
+三、目录与备份
+--------------
+  <prefix>/app     程序与虚拟环境（升级时整体替换）
+  <prefix>/data    文档、SQLite、字体缓存（升级保留，备份这里）
+  <prefix>/logs    应用日志与 uvicorn.log
+  <prefix>/run     pid 文件
+
+四、模型配置
+------------
+单机版没有“模型配置”页面（也不需要登录）。模型连接写在
+<prefix>/app/backend/application-local.yml 的 llm 段，改完重启服务。
+
+五、常见问题
+------------
+- 安装报“未找到可用的中文字体”：安装中文字体包后重跑 install.sh：
+  RHEL/CentOS: sudo dnf install google-noto-sans-cjk-fonts
+  Debian/Ubuntu: sudo apt install fonts-noto-cjk
+- 安装报“端口不可用”：换端口 --port 9011，或用 ss -lntp 查看占用。
+- 安装报“模型服务不可达”：先确认 llm.base_url 与网络，再重跑 install.sh；
+  也可用 --skip-llm 先安装、之后再改 YAML。
+- 启动失败：查看 <prefix>/logs/uvicorn.log 与 <prefix>/logs/ 下的应用日志。

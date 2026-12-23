@@ -19,6 +19,7 @@ YAML_FIELDS = {
     ("app", "admin_usernames"): "admin_usernames",
     ("server", "host"): "host",
     ("server", "port"): "port",
+    ("server", "allow_remote_bind"): "allow_remote_bind",
     ("server", "data_dir"): "data_dir",
     ("server", "frontend_dist"): "frontend_dist",
     ("log", "dir"): "log_dir",
@@ -94,6 +95,16 @@ def current_profile() -> str:
     return raw
 
 
+def env_overrides_allowed() -> bool:
+    """Local development lets ``HOST``/``PORT``/``DATABASE_URL`` override the YAML.
+
+    The packaged single-machine service sets ``APP_CONFIG_STRICT=1`` so a login
+    shell variable (tcsh always exports ``HOST``) cannot silently change the
+    listening address.
+    """
+    return os.environ.get("APP_CONFIG_STRICT", "").strip().lower() not in {"1", "true", "yes", "on"}
+
+
 def writable_config_file_path() -> Path:
     profile = current_profile()
     override = os.environ.get("APP_CONFIG_FILE", "").strip() if profile == "local" else ""
@@ -137,7 +148,7 @@ def settings_values_from_yaml() -> dict[str, Any]:
             raise ValueError(f"配置段 {section} 必须是 YAML 映射: {path}")
         if key in section_values and section_values[key] is not None:
             values[field] = section_values[key]
-    if profile == "local":
+    if profile == "local" and env_overrides_allowed():
         # Keep explicitly supplied developer/CI overrides. Deployed profiles use YAML.
         for field in tuple(values):
             if field.upper() in os.environ:
@@ -146,13 +157,13 @@ def settings_values_from_yaml() -> dict[str, Any]:
     return values
 
 
-def _updated_model_yaml(text: str, updates: dict[str, Any]) -> str:
+def _updated_section_yaml(text: str, section: str, updates: dict[str, Any]) -> str:
     root = yaml.compose(text, Loader=yaml.SafeLoader)
-    model = next((value for key, value in root.value if key.value == "llm"), None)
+    model = next((value for key, value in root.value if key.value == section), None)
     if model is None:
-        return text.rstrip() + "\n\n" + yaml.safe_dump({"llm": updates}, allow_unicode=True)
+        return text.rstrip() + "\n\n" + yaml.safe_dump({section: updates}, allow_unicode=True)
     if model.flow_style:
-        values = yaml.safe_load(text)["llm"]
+        values = yaml.safe_load(text)[section]
         values.update(updates)
         rendered = yaml.safe_dump(values, allow_unicode=True, default_flow_style=True, width=999999).strip()
         return text[:model.start_mark.index] + rendered + text[model.end_mark.index:]
@@ -181,11 +192,7 @@ def _updated_model_yaml(text: str, updates: dict[str, Any]) -> str:
     return text
 
 
-def save_llm_yaml(values: dict[str, Any], path: Path | None = None) -> Path:
-    target = path or writable_config_file_path()
-    source = target if target.is_file() else config_file_path()
-    updates = {field: values[field] for field in LLM_YAML_FIELDS if field in values}
-    text = _updated_model_yaml(source.read_text(encoding="utf-8"), updates)
+def _replace_file(target: Path, text: str) -> Path:
     # Replace within the configuration directory so a failed write keeps the old file.
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
         temporary = Path(stream.name)
@@ -197,3 +204,20 @@ def save_llm_yaml(values: dict[str, Any], path: Path | None = None) -> Path:
         finally:
             temporary.unlink(missing_ok=True)
     return target
+
+
+def save_llm_yaml(values: dict[str, Any], path: Path | None = None) -> Path:
+    target = path or writable_config_file_path()
+    source = target if target.is_file() else config_file_path()
+    updates = {field: values[field] for field in LLM_YAML_FIELDS if field in values}
+    return _replace_file(target, _updated_section_yaml(source.read_text(encoding="utf-8"), "llm", updates))
+
+
+def save_config_section(section: str, values: dict[str, Any], path: Path | None = None) -> Path:
+    """Persist a top-level YAML section while keeping comments and layout.
+
+    Used by the single-machine installer to write fonts, port and data paths.
+    """
+    target = path or writable_config_file_path()
+    source = target if target.is_file() else config_file_path()
+    return _replace_file(target, _updated_section_yaml(source.read_text(encoding="utf-8"), section, values))

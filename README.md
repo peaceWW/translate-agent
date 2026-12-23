@@ -164,7 +164,7 @@ flowchart TD
 - `backend/application.defaults.yml` 是统一的配置参考和本地默认值。运行 YAML 同样位于 `backend/`。OIDC 公共 CA 位于 `backend/config/<环境>/`。
 - `backend/tests/` 放后端回归测试。
 - `frontend/src/` 按应用外壳 `shell/`、账户和设置 `system/`、翻译工作台 `translation/` 划分。浏览器检查位于 `frontend/checks/`。
-- 根目录 `scripts/` 放 Linux 本地开发的启停脚本。根目录 `manage.sh` 和 `manage.bat` 是服务管理入口。
+- 根目录 `scripts/` 放构建与安装脚本：`build-linux-package.sh` 打离线包，`package/` 是随包分发的安装、启停、状态与卸载脚本。根目录 `manage.sh` 和 `manage.bat` 是开发/部署服务管理入口。
 - `backend/data/`、`logs/`、`.runtime/` 保存运行数据、日志和进程状态。项目文档位于 `docs/`。
 
 ## Jenkins 部署
@@ -194,6 +194,46 @@ bash manage.sh restart uat
 
 启动失败查看 `logs/uvicorn.log` 及应用日志。恢复上一版本时重新发布对应的 Git 提交。主机准备和故障处理见[运行手册](docs/operations/OPERATIONS.md)。
 
+## Linux 单机安装包（离线）
+
+面向“一台 Linux 机器、一个模型服务、不需要账号体系”的交付形态：安装包自带 CPython 运行时、全部 wheel、构建好的前端页面和 Noto CJK 兜底字体，目标机**不需要 Python、不需要联网、不需要 root、不注册开机自启**。
+
+在 Linux x86_64 构建机（需 Node.js 与可访问的 pip 镜像）执行：
+
+```bash
+cd <仓库根目录>
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+  bash scripts/build-linux-package.sh --version 20261223-1
+# 产物：../translate-agent-dist/translate-agent-single-<版本>-linux-x86_64.tar.gz
+```
+
+参数：`--out DIR` 产物目录；`--skip-frontend` 复用已有 `frontend/dist`；`--no-bundle-fonts` 不打包兜底字体。运行时默认取 `/opt/academic-translate-python/cpython-*-linux-x86_64-gnu`，也可用 `PYTHON_RUNTIME` 指定。
+
+目标机安装与运行：
+
+```bash
+tar xzf translate-agent-single-<版本>-linux-x86_64.tar.gz
+cd translate-agent-single-<版本>-linux-x86_64
+bash install.sh --prefix ~/academic-translate --port 9010
+
+bash ~/academic-translate/app/scripts/start.sh
+bash ~/academic-translate/app/scripts/status.sh
+bash ~/academic-translate/app/scripts/stop.sh
+```
+
+安装过程会创建 `<prefix>/{app,data,logs,run}`，用包内运行时创建虚拟环境并离线安装 wheel；随后探测系统字体（fontconfig、Noto/文泉驿常见路径），没有则使用包内 Noto CJK，并写入 `backend/application-local.yml` 的 `fonts` 段。安装检查策略：
+
+默认监听 `0.0.0.0`（任意地址），安装时会写 `server.allow_remote_bind: true`，因此局域网内其他机器可以直接用 `http://<服务器IP>:<端口>/` 访问，不需要 Nginx；需要只给本机用时传 `--host 127.0.0.1`。UAT/PRD 的部署校验仍默认要求回环监听，除非显式设置 `allow_remote_bind: true`。
+
+| 检查 | 失败处理 |
+| --- | --- |
+| 中文字体 | 硬失败（系统与包内都没有才失败） |
+| 数据目录可写、端口可用 | 硬失败 |
+| 模型服务连通（一次极小探测） | 默认警告并继续，`--strict-llm` 时失败 |
+| 字体与模型同时不可用 | 失败 |
+
+升级时保留 `data/` 与 `logs/`，旧程序移到 `<prefix>/app.old-<时间戳>`。脚本以 `APP_CONFIG_STRICT=1` 运行，确保 YAML 是唯一配置来源——否则登录 shell 里的 `HOST`（tcsh 默认导出）会覆盖监听地址。卸载：`bash <prefix>/app/scripts/uninstall.sh`（加 `--purge` 连数据一起删）。
+
 ## 快速开始
 
 ### 环境准备
@@ -201,7 +241,7 @@ bash manage.sh restart uat
 - Python 3.13；后端依赖以 `backend/requirements.txt` 为准。
 - Node.js 20.19+（20.x）或 22.12+；当前 Vite 包的要求为 `^20.19.0 || >=22.12.0`。
 - 可访问的模型服务；视觉翻译需要模型支持图片输入。
-- 中文字体：当前字体处理优先查找 Windows 字体，可使用微软雅黑或宋体配置。其他系统需自行准备字体并验证排版效果。
+- 中文字体：Windows 自动查找微软雅黑/宋体；Linux 需在 YAML 的 `fonts` 段指向 Noto CJK 等字体（单机安装包会自动探测并写入）。
 
 ### 本地项目管理脚本
 
@@ -256,7 +296,7 @@ npm install
 npm run dev
 ```
 
-前端开发服务器默认将 API 请求代理至本机后端 9010 端口。管理脚本会把 YAML 中的实际端口传给 Vite，手动启动时可设置 DEV_BACKEND_PORT。默认监听 `0.0.0.0`；局域网设备可访问 `http://<服务机器的局域网 IP>:5173`，需要系统防火墙允许访问。
+前端开发服务器默认将 API 请求代理至本机后端 9010 端口。管理脚本会把 YAML 中的实际端口传给 Vite，手动启动时可设置 DEV_BACKEND_PORT。默认监听 `0.0.0.0`；局域网设备可访问 `http://<服务机器的局域网 IP>:5173`，需要系统防火墙允许访问。若本机已存在 `frontend/dist`，后端 local 启动会自动同端口托管该页面（与安装包行为一致）；删掉 dist 即回到纯 API 模式。
 
 本地默认是单机版本：`auth_mode: none`，打开页面即进入工作台，不需要注册登录，也不上传 OSS；需要账户隔离或统一登录时再改回 `local`/`sso`。`none` 只能用于 local，部署入口会拒绝该模式。页面图像和待译文字仍会发送给配置的模型服务，本地存储不等于完全离线翻译；不要把当前实现直接作为公开互联网服务部署。
 
@@ -275,7 +315,7 @@ npm run dev
 | 配置段 | 职责与可选项 |
 | --- | --- |
 | `app`、`oidc` | 认证实现 `none`（单机免登录，仅 local）、`local`（账号登录）或 `sso`（统一登录），以及管理员身份、Keycloak、会话时间与专用 CA。UAT/PRD 走统一登录 |
-| `server` | 监听主机及端口、数据目录与 SPA 路径。Jenkins 发布的 SPA 位于 `frontend/dist` |
+| `server` | 监听主机及端口、数据目录与 SPA 路径。Jenkins 发布的 SPA 位于 `frontend/dist`。`allow_remote_bind: true` 表示不再要求回环 + 反向代理，单机版默认开启 |
 | `log` | 日志级别、目录、文件名、文件日志开关、单文件大小和保留份数 |
 | `database` | 当前环境数据库连接。单机留空即用数据目录内的 SQLite；部署环境填写 MySQL |
 | `app.storage_backend`、`s3` | 本地或 S3 兼容存储。单机默认 `local` 且 `upload_translated_to_oss: false`，也可为 `local` 开启一份译文上传 |

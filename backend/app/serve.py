@@ -22,8 +22,12 @@ def check_deployment(settings):
     AUTH_PROVIDERS.require(settings.auth_mode)
     MODEL_PROVIDERS.require(settings.model_provider)
     STORAGE_PROVIDERS.require(settings.storage_backend)
-    if settings.host != "127.0.0.1":
-        raise ValueError("部署环境须在 127.0.0.1 上监听，由反向代理对外提供服务")
+    # Loopback + reverse proxy is the default topology. A single-machine install
+    # that should be reachable from any address opts out with an explicit flag.
+    if settings.host != "127.0.0.1" and not settings.allow_remote_bind:
+        raise ValueError(
+            "部署环境须在 127.0.0.1 上监听，由反向代理对外提供服务；"
+            "如需直接对外监听，请在 server 段设置 allow_remote_bind: true")
     if settings.auth_mode != "sso":
         raise ValueError("UAT/PRD 必须使用统一身份认证")
     configured(settings)
@@ -70,7 +74,11 @@ def main():
             listener.bind((settings.host, settings.port))
     if args.action == "check":
         return
-    uvicorn.run("app.web:app" if deployed else "app.main:app", host=settings.host,
+    # A local profile with a built SPA behaves like a single-machine install:
+    # one process serves both the API and the page. Without dist it stays API-only
+    # so the Vite dev server can proxy to it.
+    serves_spa = deployed or settings.config_path(settings.frontend_dist or "../frontend/dist").is_dir()
+    uvicorn.run("app.web:app" if serves_spa else "app.main:app", host=settings.host,
                 port=settings.port, reload=args.reload, access_log=not deployed, workers=1)
 
 
