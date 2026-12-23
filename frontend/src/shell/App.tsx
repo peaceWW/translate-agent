@@ -4,7 +4,7 @@ import { modelApi, type ModelHealth } from '../system/modelApi'
 import { api } from '../translation/api'
 import './App.css'
 import { useAccount } from '../system/Auth'
-import NavTree, { type TreeGroup } from './NavTree'
+import NavList, { type NavItem } from './NavList'
 
 function useModelHealth() {
   const [health, setHealth] = useState<ModelHealth | null>(null)
@@ -52,25 +52,14 @@ export default function App() {
     return () => { active = false }
   }, [docId])
 
-  const groups: TreeGroup[] = [
-    {
-      id: 'workspace',
-      label: '翻译工作台',
-      items: [
-        { to: '/translate', label: '翻译列表', end: true },
-        ...(documentTab ? [{ to: documentTab.to, label: documentTab.label, end: true }] : []),
-        { to: '/history', label: '历史记录' },
-        { to: '/terms', label: '我的术语库' },
-      ],
-    },
-    {
-      id: 'system',
-      label: '系统',
-      items: authMode !== 'none' && user.role === 'admin'
-        ? [{ to: '/models', label: '模型配置', end: true }]
-        : [],
-    },
+  const items: NavItem[] = [
+    { to: '/translate', label: '翻译列表', end: true, icon: 'list' },
+    ...(documentTab ? [{ to: documentTab.to, label: documentTab.label, end: true, icon: 'document' as const }] : []),
+    { to: '/terms', label: '我的术语库', icon: 'terms' },
   ]
+  const secondary: NavItem[] = authMode !== 'none' && user.role === 'admin'
+    ? [{ to: '/models', label: '模型配置', end: true, icon: 'models' }]
+    : []
 
   return (
     <div className="app-shell">
@@ -82,7 +71,7 @@ export default function App() {
             <div className="brand-sub">专业学术论文翻译智能体</div>
           </div>
         </div>
-        <NavTree groups={groups} />
+        <NavList items={items} secondary={secondary} />
         <div className="rail-foot">
           <div className="rail-user">
             <span className="account-avatar" aria-hidden="true">{(user.display_name || user.username || '·').slice(0, 1)}</span>

@@ -166,6 +166,9 @@ export default function HomePage() {
                     <Link className="btn small" to={`/translate/${doc.doc_id}`}>
                       {doc.status === 'uploaded' || doc.status === 'failed' ? '选择页码 / 翻译' : '查看'}
                     </Link>
+                    {doc.status === 'completed' && doc.output_ready && (
+                      <a className="btn small" href={`/api/documents/${doc.doc_id}/translated.pdf`} download>下载译文</a>
+                    )}
                     <button type="button" className="btn small danger" disabled={isRunning(doc.status)} onClick={() => void deleteDoc(doc.doc_id, doc.filename)}>删除</button>
                   </div>
                 </td>
